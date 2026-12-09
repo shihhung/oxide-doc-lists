@@ -73,6 +73,9 @@ pub struct ListFormatting {
     list_defs: Vec<ListDef>,
     /// Indexed by `ilfo - 1` (`ilfo` is 1-based).
     lfos: Vec<LfoEntry>,
+    /// Indexed by `istd`: the `ilfo` and `ilvl` the style's chain states.
+    /// Filled by `DocDocument`'s reader; read by `paragraph_list_info` only.
+    pub(crate) style_lists: Vec<(Option<i16>, Option<u8>)>,
 }
 
 impl ListFormatting {
@@ -119,7 +122,11 @@ impl ListFormatting {
             Vec::new()
         };
 
-        Self { list_defs, lfos }
+        Self {
+            list_defs,
+            lfos,
+            style_lists: Vec::new(),
+        }
     }
 
     /// Resolve a paragraph's declared list level, given its `ilfo`
@@ -340,6 +347,7 @@ impl ListFormatting {
                     start_overrides: Vec::new(),
                 })
                 .collect(),
+            style_lists: Vec::new(),
         }
     }
 }

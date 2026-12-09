@@ -49,6 +49,10 @@ pub struct StyleDef {
     /// unusable name, and the built-ins reported under a canonical name
     /// (those do not need one stored).
     pub(crate) display_name: Option<String>,
+    /// The `sprmPIlfo` and `sprmPIlvl` of the style's own `UpxPapx`; `None`
+    /// when it states none. Read by nothing in this crate.
+    pub own_ilfo: Option<i16>,
+    pub own_ilvl: Option<u8>,
 }
 
 /// `StdfBase.stk` of a paragraph style ([MS-DOC] §2.9.253).
@@ -331,6 +335,8 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             stk,
             own_ftc_other: style_own_ftc_other(std, cb_std_base),
             display_name: None,
+            own_ilfo: style_own_list(std, cb_std_base).0,
+            own_ilvl: style_own_list(std, cb_std_base).1,
         });
         pos += cb_std;
         // LPStd entries are stored on even-byte boundaries and `cbStd` does NOT
@@ -421,6 +427,64 @@ fn style_inheritance(std: &[u8], cb_std_base: usize) -> (Option<u16>, Option<u8>
         None => None,
     };
     (base, own_outline)
+}
+
+/// The `ilfo` and `ilvl` a paragraph style's own `UpxPapx` states, found as
+/// [`style_inheritance`] finds its outline level.
+fn style_own_list(std: &[u8], cb_std_base: usize) -> (Option<i16>, Option<u8>) {
+    if std.len() < 6 {
+        return (None, None);
+    }
+    let stk = u16::from_le_bytes([std[2], std[3]]) & 0x000F;
+    let cupx = u16::from_le_bytes([std[4], std[5]]) & 0x000F;
+    if stk != STK_PARAGRAPH || cupx == 0 {
+        return (None, None);
+    }
+    let Some(cch) = std
+        .get(cb_std_base..cb_std_base.saturating_add(2))
+        .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    else {
+        return (None, None);
+    };
+    let mut at = cb_std_base + 2 + 2 * cch + 2;
+    if !at.is_multiple_of(2) {
+        at += 1;
+    }
+    let Some(cb_upx) = std
+        .get(at..at.saturating_add(2))
+        .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+    else {
+        return (None, None);
+    };
+    let Some(grpprl) = std
+        .get(at + 2..at + 2 + cb_upx)
+        .filter(|upx| upx.len() >= 2)
+        .map(|upx| &upx[2..])
+    else {
+        return (None, None);
+    };
+    let props = extract_pap_props(grpprl);
+    (props.ilfo, props.ilvl)
+}
+
+/// The `ilfo` and `ilvl` style `istd` gives a paragraph: each from the first
+/// style along the `istdBase` chain that states it, at most
+/// [`MAX_STYLE_CHAIN`] steps.
+pub fn style_list_for_istd(styles: &[StyleDef], istd: u16) -> (Option<i16>, Option<u8>) {
+    let (mut ilfo, mut ilvl) = (None, None);
+    let mut current = istd;
+    for _ in 0..MAX_STYLE_CHAIN {
+        let Some(s) = styles.get(usize::from(current)) else {
+            break;
+        };
+        ilfo = ilfo.or(s.own_ilfo);
+        ilvl = ilvl.or(s.own_ilvl);
+        match s.base {
+            Some(base) if ilfo.is_none() || ilvl.is_none() => current = base,
+            _ => break,
+        }
+    }
+    (ilfo, ilvl)
 }
 
 /// `STK_CHARACTER`: `StdfBase.stk` of a character style ([MS-DOC] §2.9.253).

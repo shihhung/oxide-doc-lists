@@ -35,7 +35,7 @@ mod word6_papx;
 pub(crate) const MAX_OUTLINE_LEVEL: u8 = 9;
 
 pub use crate::core::OfficeDocument;
-pub use document::{DocDocument, SubDocument, SubDocumentKind};
+pub use document::{DocDocument, ParagraphListInfo, SubDocument, SubDocumentKind};
 pub use error::{DocError, Result};
 pub use images::{DocImage, ImageFormat};
 pub(crate) use list_format::ListFormatting;

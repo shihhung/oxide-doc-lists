@@ -388,6 +388,9 @@ pub struct PapProps {
     /// `sprmPDyaLine` (0x6412): line spacing, in the IR's DOCX-shaped
     /// units (240ths of a line for `Auto`, twips otherwise).
     pub line_spacing: Option<LineSpacing>,
+    /// The paragraph's style (`istd`): the PAPX header's, replaced by a direct
+    /// `sprmPIstd`. Set by `build_paragraphs`; read by nothing in this crate.
+    pub istd: u16,
 }
 
 /// What a paragraph's outline level is, once direct formatting and the style

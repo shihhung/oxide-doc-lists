@@ -722,6 +722,7 @@ fn emit_paragraph(
     let istd = props.style_istd.unwrap_or(run.istd);
     props.outline_level = resolve_outline_level(&props, istd, styles);
     props.style_name = style_name_for_istd(styles, istd);
+    props.istd = istd;
     out.push(DocParagraph {
         text: content,
         terminator,

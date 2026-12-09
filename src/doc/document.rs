@@ -24,6 +24,43 @@ use super::piece_table::{
 use super::styles::parse_style_sheet;
 use crate::cfb::blip::BlipDiagnostics;
 
+/// One structured main-text paragraph's text, place and list properties, as
+/// [`DocDocument::paragraph_list_info`] gives them. The fields are the
+/// paragraph's own (`PapProps`); `style_ilfo` and `style_ilvl` are its style
+/// chain's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParagraphListInfo {
+    /// The text, without the terminating mark.
+    pub text: String,
+    /// The terminating mark: `\r`, `\x07` (cell or row end) or `\x0C`.
+    pub terminator: char,
+    /// `sprmPFInTable`.
+    pub in_table: bool,
+    /// The paragraph ends a table row (it carries the row's TAP).
+    pub row_end: bool,
+    /// `sprmPFInnerTableCell`: ends a cell of a nested table.
+    pub inner_cell_end: bool,
+    /// `sprmPItap`: the table nesting depth.
+    pub itap: u8,
+    /// `sprmPIlfo`, signed.
+    pub ilfo: Option<i16>,
+    /// `sprmPIlvl`.
+    pub ilvl: Option<u8>,
+    /// The paragraph's style.
+    pub istd: u16,
+    /// The style chain's `ilfo`.
+    pub style_ilfo: Option<i16>,
+    /// The style chain's `ilvl`.
+    pub style_ilvl: Option<u8>,
+    /// The zero-based outline level when the paragraph is a heading.
+    pub heading: Option<u8>,
+    /// Main-text CP just past the paragraph's mark.
+    pub cp_end: u32,
+    /// For a row end with a row definition: each cell's `fVertMerge`
+    /// (0 none, 1 continuation, 3 first cell of a merge). Empty otherwise.
+    pub cell_merge: Vec<u8>,
+}
+
 /// A parsed legacy Word document.
 #[derive(Debug)]
 pub struct DocDocument {
@@ -492,6 +529,7 @@ impl DocDocument {
         // PAPX FKP, when the FIB advertises one. Without it we cannot detect
         // tables or lists, so `doc_to_ir` falls back to the line heuristic.
         let mut style_warnings = crate::core::notice::Notices::new();
+        let mut style_lists = Vec::new();
         // The Data stream (if present) holds the pictures, decoded lazily, and
         // the property lists of paragraphs whose PAPX is too large to fit.
         let data_stream = cfb.open_stream("Data").unwrap_or_default();
@@ -530,6 +568,9 @@ impl DocDocument {
                 let sheet = parse_style_sheet(&table_stream, &fib);
                 style_warnings.push_all(crate::options::DamageKind::Recovered, sheet.warnings);
                 let styles = sheet.styles;
+                style_lists = (0..styles.len())
+                    .map(|istd| super::styles::style_list_for_istd(&styles, istd as u16))
+                    .collect();
                 build_paragraphs_symbols(
                     &word_doc,
                     &pieces,
@@ -546,13 +587,14 @@ impl DocDocument {
             Vec::new()
         };
 
-        let list_formatting = ListFormatting::parse(
+        let mut list_formatting = ListFormatting::parse(
             &table_stream,
             fib.fc_plcf_lst,
             fib.lcb_plcf_lst,
             fib.fc_plf_lfo,
             fib.lcb_plf_lfo,
         );
+        list_formatting.style_lists = style_lists;
 
         let has_macros = has_vba_project(&cfb);
         // At minimum, recognize an embedded OLE object exists and
@@ -891,6 +933,44 @@ impl DocDocument {
     /// Get a reference to the extracted plain text.
     pub fn plain_text_ref(&self) -> &str {
         &self.text
+    }
+
+    /// Each structured main-text paragraph's list properties, in order, as
+    /// [`ParagraphListInfo`]: the paragraphs `to_ir` builds its elements from,
+    /// empty ones included. Empty when the document has no PAPX FKP.
+    pub fn paragraph_list_info(&self) -> Vec<ParagraphListInfo> {
+        self.paragraphs
+            .iter()
+            .map(|p| ParagraphListInfo {
+                text: p.text.clone(),
+                terminator: p.terminator,
+                in_table: p.props.f_in_table,
+                row_end: p.props.is_table_trailing_mark,
+                inner_cell_end: p.props.f_inner_table_cell,
+                itap: p.props.itap,
+                ilfo: p.props.ilfo,
+                ilvl: p.props.ilvl,
+                istd: p.props.istd,
+                style_ilfo: self
+                    .list_formatting
+                    .style_lists
+                    .get(usize::from(p.props.istd))
+                    .and_then(|s| s.0),
+                style_ilvl: self
+                    .list_formatting
+                    .style_lists
+                    .get(usize::from(p.props.istd))
+                    .and_then(|s| s.1),
+                heading: match p.props.outline_level {
+                    Some(super::OutlineLevel::Heading { level, .. }) => Some(level),
+                    _ => None,
+                },
+                cp_end: p.cp_end,
+                cell_merge: p.props.tap.as_ref().map_or_else(Vec::new, |tap| {
+                    tap.cells.iter().map(|c| ((c.rgf >> 5) & 0x03) as u8).collect()
+                }),
+            })
+            .collect()
     }
 
     /// Structured main-text paragraphs with PAP flags (table / list).
