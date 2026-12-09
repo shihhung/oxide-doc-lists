@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/office_oxide_cli", "crates/office_oxide_mcp"]
+members = ["."]
 exclude = ["bench_rust", "fuzz"]
 
 # Clippy lint configuration shared by every workspace member and every target
@@ -23,14 +23,14 @@ manual_find = "allow"
 version = "0.1.17"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/yfedoseev/office_oxide"
-homepage = "https://oxide.fyi"
-documentation = "https://office.oxide.fyi/docs/getting-started/rust"
+repository = "https://github.com/shihhung/oxide-doc-lists"
+homepage = "https://github.com/shihhung/oxide-doc-lists"
+documentation = "https://github.com/shihhung/oxide-doc-lists"
 rust-version = "1.88"
 
 [package]
-name = "office_oxide"
-description = "The fastest Office document processing library — DOCX, XLSX, PPTX, DOC, XLS, PPT"
+name = "oxide-doc-lists"
+description = "A fork of OfficeOxide 0.1.17 that also gives each paragraph's list properties in a legacy Word (.doc) file"
 
 version.workspace = true
 edition.workspace = true

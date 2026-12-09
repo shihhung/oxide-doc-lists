@@ -1,3 +1,18 @@
+# oxide-doc-lists
+
+A fork of [OfficeOxide](https://github.com/yfedoseev/office_oxide) 0.1.17. It is not the official OfficeOxide and is not endorsed by its author.
+
+What this fork changes, and nothing more:
+
+- `DocDocument::paragraph_list_info()` gives, for each main-text paragraph of a legacy Word file (.doc), its text, terminating mark, table flags, the list it belongs to and its level (its own and its style's), its style, its outline level and, for a table row end, each cell's vertical merge. The style sheet keeps each style's list and level.
+- The package is renamed `oxide-doc-lists`, as the OfficeOxide trademark policy asks of modified versions (see `TRADEMARKS.md`). The library target, the C symbols and the language bindings keep their names, so the code in this repository builds as it did. The CLI and MCP crates are not built from this fork: they are left out of the workspace.
+
+Everything OfficeOxide already gives reads as it does in 0.1.17: the new function only exposes data the parser already holds. Known upstream behaviour is left as it is, for example the LSTF flag read at byte 24 where [MS-DOC] puts it at byte 26.
+
+License: the same as OfficeOxide, `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). The original README follows.
+
+---
+
 # Office Oxide — The Fastest Native Office Document Library
 
 A fast, memory-safe library for text extraction from Office documents. Rust core with **first-class bindings for Python, Go, C#/.NET, Node.js (native and WASM), and a stable C FFI**. Handles DOCX, XLSX, PPTX, DOC, XLS, and PPT. 5–10× faster than python-docx, openpyxl, python-pptx, and xlrd; faster than python-calamine on XLSX. **Opens 97.3% of a 10,386-file test collection**; the rest are encrypted, truncated or corrupt files. MIT/Apache-2.0 dual-licensed.
