@@ -270,7 +270,7 @@ pub fn resolve_chp_cp_runs(runs: &[FkpRun], pieces: &[Piece]) -> Vec<(u32, u32, 
 /// (`(start, end, istd)`, [`super::papx::paragraph_style_ranges`]); text in
 /// none takes style 0, as a paragraph with no PAPX does. A run is split
 /// where its paragraphs' styles part it, and text in a paragraph that no run
-/// covers gets its style's values when they are not all off (where they are,
+/// covers, and main text past every run (to `text_len`), gets its style's values when they are not all off (where they are,
 /// [`resolve_chp_segments`] gives such text the defaults all the same).
 ///
 /// `styles` is the style sheet; `None` for a file that has none (its header
@@ -288,6 +288,7 @@ pub fn apply_styles(
     cp_runs: Vec<(u32, u32, ChpProps)>,
     paragraphs: &[(u32, u32, u16)],
     styles: Option<&[StyleDef]>,
+    text_len: u32,
 ) -> (Vec<(u32, u32, ChpProps)>, bool) {
     // The paragraphs sorted, each starting where the one before it ends at
     // the earliest, so that they do not overlap.
@@ -329,10 +330,12 @@ pub fn apply_styles(
             out.push((a, b, props));
         }
     }
-    if let Some(&(_, last, _)) = ranges.last() {
-        if last > covered {
-            resolver.gap(&ranges, covered, last, &mut out);
-        }
+    // The main text to its end, and every paragraph, even where no run covers them: text a
+    // file gives no run (no CHPX at all, or past the last) still takes its style, and is
+    // checked against it.
+    let last = ranges.last().map_or(0, |r| r.1).max(text_len);
+    if last > covered {
+        resolver.gap(&ranges, covered, last, &mut out);
     }
     out.sort_unstable_by_key(|&(s, _, _)| s);
     (out, resolver.unresolved)
@@ -674,21 +677,38 @@ mod tests {
         // Paragraph [0, 4) Normal, [4, 10) struck; the run covers [2, 6).
         let paragraphs = [(4, 10, 1), (0, 4, 0)];
         let (runs, unresolved) =
-            apply_styles(vec![(2, 6, flip.clone())], &paragraphs, Some(&styles));
+            apply_styles(vec![(2, 6, flip.clone())], &paragraphs, Some(&styles), 0);
         assert!(!unresolved);
         let got: Vec<(u32, u32, bool)> = runs.iter().map(|(a, b, p)| (*a, *b, p.strike)).collect();
         // [2, 4) negates Normal: struck; [4, 6) negates struck: not; the gap
         // [6, 10) takes the struck style; Normal's gap [0, 2) is left out.
         assert_eq!(got, [(2, 4, true), (4, 6, false), (6, 10, true)]);
 
-        let (_, unresolved) = apply_styles(vec![(0, 4, flip.clone())], &[(0, 4, 7)], Some(&styles));
+        let (_, unresolved) =
+            apply_styles(vec![(0, 4, flip.clone())], &[(0, 4, 7)], Some(&styles), 0);
         assert!(unresolved, "a style outside the sheet");
         // A run whose own operand decides the value does not depend on it.
         let on = extract_chp_props(&[0x37, 0x08, 0x01, 0x3C, 0x08, 0x00]);
-        let (_, unresolved) = apply_styles(vec![(0, 4, on)], &[(0, 4, 7)], Some(&styles));
+        let (_, unresolved) = apply_styles(vec![(0, 4, on)], &[(0, 4, 7)], Some(&styles), 0);
         assert!(!unresolved);
-        let (runs, unresolved) = apply_styles(vec![(0, 4, flip)], &[(0, 4, 7)], None);
+        let (runs, unresolved) = apply_styles(vec![(0, 4, flip)], &[(0, 4, 7)], None, 0);
         assert!(!unresolved && runs[0].2.strike, "no sheet: styles set nothing");
+    }
+
+    /// Main text no run and no paragraph covers takes style 0's values, and is
+    /// checked against them: a struck Normal strikes it; a style sheet whose
+    /// style 0 cannot be read leaves it not known, not plain.
+    #[test]
+    fn test_apply_styles_reaches_the_end_of_the_main_text() {
+        let struck = [toggle_style(None, &[0x37, 0x08, 0x01])];
+        let (runs, unresolved) = apply_styles(vec![], &[], Some(&struck), 5);
+        assert!(!unresolved);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].0, runs[0].1, runs[0].2.strike), (0, 5, true));
+        let (_, unresolved) = apply_styles(vec![], &[], Some(&[]), 5);
+        assert!(unresolved, "a style sheet with no style 0");
+        let (runs, unresolved) = apply_styles(vec![], &[], None, 5);
+        assert!(!unresolved && runs.is_empty(), "no style sheet: nothing set");
     }
 
     /// Runs that overlap are cut to what the runs before them do not cover, so a run over many
@@ -698,7 +718,7 @@ mod tests {
         let styles = [toggle_style(None, &[])];
         let paragraphs: Vec<(u32, u32, u16)> = (0..100).map(|i| (i, i + 1, 0)).collect();
         let runs: Vec<_> = (0..100).map(|_| (0, 100, ChpProps::default())).collect();
-        let (out, _) = apply_styles(runs, &paragraphs, Some(&styles));
+        let (out, _) = apply_styles(runs, &paragraphs, Some(&styles), 0);
         assert_eq!(out.len(), 100);
         assert!(out.windows(2).all(|w| w[0].1 <= w[1].0));
     }

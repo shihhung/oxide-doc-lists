@@ -439,8 +439,11 @@ impl DocDocument {
             Some((fkp, unresolved, too_large))
         };
         let sheet = parse_style_sheet(&table_stream, &fib);
+        let section_ends = parse_plcf_sed_ends(&table_stream, fib.fc_plcf_sed, fib.lcb_plcf_sed);
         let paragraph_styles = match &papx {
-            Some((fkp, _, false)) => paragraph_style_ranges(fkp, &pieces),
+            Some((fkp, _, false)) => {
+                paragraph_style_ranges(fkp, &pieces, &word_doc, fib.lid, &section_ends)
+            },
             _ => Vec::new(),
         };
         // Every character run, its strikethrough and hidden text read with
@@ -449,6 +452,7 @@ impl DocDocument {
             resolve_chp_cp_runs(&chpx_runs, &pieces),
             &paragraph_styles,
             (fib.lcb_stshf != 0).then_some(sheet.styles.as_slice()),
+            fib.text_len,
         );
         character_pages_unread.styles_unresolved = styles_unresolved;
 
@@ -485,7 +489,6 @@ impl DocDocument {
         let mut header_footers = Vec::new();
         // Set when the text budget ran out while header/footer stories were read.
         let mut hdd_cut = false;
-        let section_ends = parse_plcf_sed_ends(&table_stream, fib.fc_plcf_sed, fib.lcb_plcf_sed);
         let mut comments = Vec::new();
         let mut cp = fib.text_len;
         for (kind, len) in [
@@ -1109,7 +1112,8 @@ fn symbol_runs(
             if runs_work_too_large(pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
                 Vec::new()
             } else {
-                paragraph_style_ranges(&fkp, pieces)
+                let section_ends = parse_plcf_sed_ends(table, fib.fc_plcf_sed, fib.lcb_plcf_sed);
+                paragraph_style_ranges(&fkp, pieces, word_doc, fib.lid, &section_ends)
             }
         } else {
             Vec::new()

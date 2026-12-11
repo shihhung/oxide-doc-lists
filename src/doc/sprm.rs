@@ -898,10 +898,11 @@ fn toggle(operand: u8, current: bool) -> bool {
 
 /// What a sequence of ToggleOperands does to the value in force: the value
 /// a style gives, for a run's own operands, or the value of the style it is
-/// based on, for a style's. `0x00` sets it off, `0x01` on, `0x80` keeps it,
-/// `0x81` negates it; any other value is read as on, as [`toggle`] reads it.
-/// For one operand that is [MS-DOC] ToggleOperand; operands that follow
-/// one another apply in turn, as [`toggle`] applies them.
+/// based on, for a style's. `0x00` sets it off, `0x01` on, `0x80` to the
+/// style's value, `0x81` to its opposite ([MS-DOC] ToggleOperand: both are
+/// relative to the style, not to an operand before them); any other value is
+/// read as on, as [`toggle`] reads it. The last operand of a property is its
+/// value: one that follows another replaces it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Toggle {
@@ -914,17 +915,12 @@ pub enum Toggle {
 }
 
 impl Toggle {
-    /// This, followed by `operand`.
-    fn then(self, operand: u8) -> Self {
+    /// The toggle of `operand`, which replaces whatever came before it.
+    fn of(operand: u8) -> Self {
         match operand {
             0x00 => Self::Off,
-            0x80 => self,
-            0x81 => match self {
-                Self::Keep => Self::Flip,
-                Self::Flip => Self::Keep,
-                Self::Off => Self::On,
-                Self::On => Self::Off,
-            },
+            0x80 => Self::Keep,
+            0x81 => Self::Flip,
             _ => Self::On,
         }
     }
@@ -1029,7 +1025,7 @@ impl StyleToggles {
             },
             _ => return,
         };
-        self.set(at, self.get(at).then(b));
+        self.set(at, Toggle::of(b));
     }
 }
 
@@ -2350,8 +2346,6 @@ mod tests {
         for opcode in [
             [0x35, 0x08], // sprmCFBold
             [0x36, 0x08], // sprmCFItalic
-            [0x37, 0x08], // sprmCFStrike
-            [0x53, 0x2A], // sprmCFDStrike
             [0x3B, 0x08], // sprmCFCaps
             [0x3A, 0x08], // sprmCFSmallCaps
             [0x00, 0x08], // sprmCFRMarkDel
@@ -2380,7 +2374,8 @@ mod tests {
         assert!(extract_chp_props(&[0x3C, 0x08, 0x01]).vanish);
         assert!(extract_chp_props(&[0x3C, 0x08, 0x81]).vanish);
         assert!(!extract_chp_props(&[0x3C, 0x08, 0x80]).vanish);
-        assert!(extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]).vanish);
+        // A later operand replaces an earlier one; 0x80 is the style's value.
+        assert!(!extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]).vanish);
         assert!(!extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]).vanish);
         let hidden = ToggleValues {
             vanish: true,
@@ -2445,6 +2440,33 @@ mod tests {
             ..Default::default()
         });
         assert!(!props.strike);
+    }
+
+    /// Operands of one property that follow one another, in one `grpprl` or
+    /// in a run's CHPX then its piece's modifier: the last one is the value,
+    /// and `0x80` and `0x81` are relative to the style, not to the operand
+    /// before ([MS-DOC] ToggleOperand). Over a style that does not strike:
+    /// `0x01, 0x80` off, `0x01, 0x81` on, `0x81, 0x81` on, `0x00, 0x81` on.
+    #[test]
+    fn test_a_later_toggle_operand_replaces_an_earlier_one() {
+        for (lo, hi) in [(0x37u8, 0x08u8), (0x53, 0x2A), (0x3C, 0x08)] {
+            let read = |first: u8, second: u8| {
+                let p = extract_chp_props(&[lo, hi, first, lo, hi, second]);
+                if lo == 0x3C { p.vanish } else { p.strike }
+            };
+            assert!(!read(0x01, 0x80), "{lo:02X}{hi:02X}");
+            assert!(read(0x01, 0x81), "{lo:02X}{hi:02X}");
+            assert!(read(0x81, 0x81), "{lo:02X}{hi:02X}");
+            assert!(read(0x00, 0x81), "{lo:02X}{hi:02X}");
+            let mut over_piece = extract_chp_props(&[lo, hi, 0x01]);
+            apply_chp_grpprl(&mut over_piece, &[lo, hi, 0x80]);
+            let got = if lo == 0x3C {
+                over_piece.vanish
+            } else {
+                over_piece.strike
+            };
+            assert!(!got, "{lo:02X}{hi:02X}: a piece's 0x80 sets the style's value");
+        }
     }
 
     /// `sprmCIstd` sets the text back to its styles before the character

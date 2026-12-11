@@ -59,7 +59,8 @@ pub struct StyleDef {
     pub own_toggles: StyleToggles,
     /// The style's own character properties could not be read: its kind is
     /// a table or numbering style, which this reader does not apply to
-    /// characters, or its `UpxChpx` runs past the `STD`. What it gives
+    /// characters, or none of the four kinds; the `STD` is shorter than its
+    /// `StdfBase`; or its `UpxChpx` runs past the `STD`. What it gives
     /// [`style_toggle_values`] is then not known.
     pub own_toggles_unread: bool,
 }
@@ -509,9 +510,8 @@ pub fn style_list_for_istd(styles: &[StyleDef], istd: u16) -> (Option<i16>, Opti
 /// `STK_CHARACTER`: `StdfBase.stk` of a character style ([MS-DOC] §2.9.253).
 const STK_CHARACTER: u16 = 2;
 
-/// `StdfBase.stk` of a table and of a numbering style ([MS-DOC] §2.9.253).
-const STK_TABLE: u16 = 3;
-const STK_NUMBERING: u16 = 4;
+/// The length of `StdfBase` ([MS-DOC] §2.9.260), the start of every `STD`.
+const STDF_BASE_LEN: usize = 10;
 
 /// A style's own `UpxChpx`: its character `grpprl`.
 ///
@@ -519,21 +519,24 @@ const STK_NUMBERING: u16 = 4;
 /// bytes, each starting on an even offset within the `STD`, [MS-DOC] §2.9.258).
 /// A paragraph style holds a `UpxPapx` then a `UpxChpx`; a character style
 /// holds a `UpxChpx` only. The `UpxChpx` is a bare character `grpprl`
-/// ([MS-DOC] §2.9.328). `Ok(None)` for a style that has none: an empty
-/// slot, or one whose `cupx` stops before it. `Err` for a table or
-/// numbering style, whose character properties this reader does not apply,
-/// and for any bound that does not hold.
+/// ([MS-DOC] §2.9.328). `Ok(None)` for a style that has none: one whose
+/// `cupx` stops before it. `Err` for a table or numbering style, whose
+/// character properties this reader does not apply, a kind (`stk`) that is
+/// none of the four, a style shorter than its `StdfBase`, and any bound that
+/// does not hold.
 fn style_own_chpx(std: &[u8], cb_std_base: usize) -> Result<Option<&[u8]>, ()> {
-    if std.len() < 6 {
-        return Ok(None);
+    // An empty slot (`cbStd` 0) never comes here; a style shorter than its
+    // `StdfBase` is cut short.
+    if std.len() < STDF_BASE_LEN {
+        return Err(());
     }
     let stk = u16::from_le_bytes([std[2], std[3]]) & 0x000F;
     let cupx = usize::from(u16::from_le_bytes([std[4], std[5]]) & 0x000F);
     let chpx_index = match stk {
         STK_PARAGRAPH => 1,
         STK_CHARACTER => 0,
-        STK_TABLE | STK_NUMBERING => return Err(()),
-        _ => return Ok(None),
+        // A table or numbering style, and a kind [MS-DOC] does not have.
+        _ => return Err(()),
     };
     if cupx <= chpx_index {
         return Ok(None);
@@ -1614,7 +1617,7 @@ mod tests {
             style_std(STK_PARAGRAPH, None, &[]),
             style_std(STK_PARAGRAPH, Some(0), &STRIKE_ON),
             style_std(STK_CHARACTER, None, &STRIKE_FLIP),
-            style_std(STK_TABLE, None, &[]),
+            style_std(3, None, &[]),
         ]);
         assert_eq!(styles[0].own_toggles, StyleToggles::default());
         assert_eq!(styles[1].own_toggles.strike(), crate::doc::sprm::Toggle::On);
@@ -1625,6 +1628,30 @@ mod tests {
         let at = cut.len() - STRIKE_ON.len() - 2;
         cut[at..at + 2].copy_from_slice(&0x00F0u16.to_le_bytes());
         assert_eq!(style_own_chpx(&cut, 10), Err(()));
+    }
+
+    /// A style cut shorter than its `StdfBase`, and one of a kind [MS-DOC] does
+    /// not have (`stk` 0 or 5), are not read: a character in them is not
+    /// known, not plain. An empty slot (`cbStd` 0) is a style that sets nothing.
+    #[test]
+    fn test_a_cut_style_or_a_kind_not_known_is_not_read() {
+        let mut stsh = stsh_of(&[
+            frame_std(&style_std(STK_PARAGRAPH, None, &[])),
+            frame_std(&[0, 0, 1, 0]),
+            frame_std(&style_std(5, None, &STRIKE_ON)),
+            frame_std(&style_std(0, None, &[])),
+        ]);
+        stsh.extend_from_slice(&0u16.to_le_bytes()); // an empty slot
+        stsh[2..4].copy_from_slice(&5u16.to_le_bytes());
+        let styles = parse_stsh(&stsh).styles;
+        assert_eq!(styles.len(), 5);
+        assert!(!styles[0].own_toggles_unread);
+        assert!(styles[1].own_toggles_unread, "cut short");
+        assert!(styles[2].own_toggles_unread, "stk 5");
+        assert!(styles[3].own_toggles_unread, "stk 0");
+        assert!(!styles[4].own_toggles_unread, "an empty slot");
+        assert_eq!(style_toggle_values(&styles, 1, OFF), None);
+        assert_eq!(style_toggle_values(&styles, 4, OFF), Some(OFF));
     }
 
     /// The `istdBase` chain applies from its root down: a grandparent's

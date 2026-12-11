@@ -51,25 +51,83 @@ struct PapxData {
     istd: u16,
 }
 
-/// Each paragraph of `fkp` as a character-position range with its style
-/// (`istd`): the PAPX header's, replaced by `sprmPIstd` when the `grpprl`
-/// carries one.
+/// Each paragraph's character positions with its style (`istd`): the PAPX
+/// header's, replaced by `sprmPIstd` when the `grpprl` carries one.
+///
+/// A paragraph's properties are those of the PAPX run that holds its mark
+/// ([MS-DOC] §2.4.6.1), as [`build_paragraphs_symbols`] reads them: every run
+/// of `fkp` is mapped to the pieces it overlaps and taken in character
+/// position order, and a stretch whose last character is no paragraph mark
+/// (`\r`, `\x07`, or a section's last character, `\x0C` at a position just
+/// before one of `section_ends`) belongs to the paragraph whose mark comes
+/// next. So in a fast-saved file, where a paragraph's text sits in pieces
+/// whose bytes other runs cover, the whole paragraph takes the style of the
+/// run with its mark. Text no run covers belongs to the next paragraph too;
+/// text after the last mark takes the last run's style, as
+/// [`build_paragraphs_symbols`] gives it. Positions outside every run and
+/// before no mark are left out.
+///
+/// Cost: one decode of one character per stretch, and each run's `grpprl`
+/// decoded once however many runs share it (`sprmPHugePapx` lists are shared
+/// by the paragraphs that name the same one, up to 64 KB each).
 pub(crate) fn paragraph_style_ranges(
     fkp: &[FkpParagraph],
     pieces: &[Piece],
+    word_doc: &[u8],
+    lid: u16,
+    section_ends: &[u32],
 ) -> Vec<(u32, u32, u16)> {
     let index = PieceFcIndex::new(pieces);
-    fkp.iter()
-        .flat_map(|p| {
-            let istd = super::sprm::extract_pap_props(&p.grpprl)
-                .style_istd
-                .unwrap_or(p.istd);
+    // A run's `sprmPIstd`, by its shared grpprl; the header's istd is each run's own.
+    let mut overrides: HashMap<(usize, usize), Option<u16>> = HashMap::new();
+    let mut stretches: Vec<(u32, u32, u16)> = Vec::new();
+    for p in fkp {
+        let key = (p.grpprl.as_ptr() as usize, p.grpprl.len());
+        let istd = overrides
+            .entry(key)
+            .or_insert_with(|| super::sprm::extract_pap_props(&p.grpprl).style_istd)
+            .unwrap_or(p.istd);
+        stretches.extend(
             index
                 .cp_ranges(p.fc_start, p.fc_end)
                 .into_iter()
-                .map(move |(a, b)| (a, b, istd))
-        })
-        .collect()
+                .map(|(a, b)| (a, b, istd)),
+        );
+    }
+    stretches.sort_unstable_by_key(|&(a, b, _)| (a, b));
+    let symbols = SymbolRuns::none();
+    let is_mark = |cp: u32| {
+        let c = decode_cp_range_symbols(word_doc, pieces, cp, cp.saturating_add(1), lid, &symbols);
+        match c.chars().next() {
+            Some('\r' | '\u{7}') => true,
+            Some('\u{C}') => section_ends.binary_search(&cp.saturating_add(1)).is_ok(),
+            _ => false,
+        }
+    };
+    let mut out = Vec::new();
+    // Where the paragraph being gathered starts; positions below are given.
+    let mut from: Option<u32> = None;
+    let mut reached = 0u32;
+    let mut last_istd = None;
+    for (a, b, istd) in stretches {
+        let a = a.max(reached);
+        if b <= a {
+            continue;
+        }
+        let start = *from.get_or_insert(a);
+        reached = b;
+        last_istd = Some(istd);
+        if is_mark(b - 1) {
+            out.push((start, b, istd));
+            from = None;
+        }
+    }
+    if let (Some(start), Some(istd)) = (from, last_istd) {
+        if reached > start {
+            out.push((start, reached, istd));
+        }
+    }
+    out
 }
 
 /// A fully-resolved main-text paragraph: its raw text, the terminating
@@ -846,6 +904,44 @@ mod tests {
             is_compressed: false,
             prm_grpprl: Vec::new(),
         }
+    }
+
+    /// A fast-saved paragraph: its first three characters are in a piece whose
+    /// bytes a run of style 1 covers, its last three, the mark among them, in
+    /// a piece whose bytes a run of style 2 covers. The whole paragraph takes
+    /// style 2, the run with its mark ([MS-DOC] §2.4.6.1); the next paragraph,
+    /// all in style 1's bytes, takes style 1. Runs that share a list keep their
+    /// own header style.
+    #[test]
+    fn test_paragraph_style_ranges_take_the_style_of_the_mark() {
+        // Bytes: 0x800 "abcde\r" (the run of style 1), 0x900 "fg\r" (style 2).
+        let mut word_doc = vec![0u8; 0xA00];
+        let put = |doc: &mut Vec<u8>, at: usize, text: &str| {
+            for (i, u) in text.encode_utf16().enumerate() {
+                doc[at + 2 * i..at + 2 * i + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        };
+        put(&mut word_doc, 0x800, "abcde\r");
+        put(&mut word_doc, 0x900, "fg\r");
+        let piece = |cp_start: u32, cp_end: u32, fc: u32| Piece {
+            cp_start,
+            cp_end,
+            fc,
+            is_compressed: false,
+            prm_grpprl: Vec::new(),
+        };
+        // CP 0..3 "abc" from 0x800, CP 3..6 "fg\r" from 0x900, CP 6..9 "de\r" from 0x806.
+        let pieces = [piece(0, 3, 0x800), piece(3, 6, 0x900), piece(6, 9, 0x806)];
+        let shared: Arc<[u8]> = Arc::from([]);
+        let run = |fc_start: u32, fc_end: u32, istd: u16| FkpParagraph {
+            fc_start,
+            fc_end,
+            grpprl: shared.clone(),
+            istd,
+        };
+        let fkp = [run(0x800, 0x80C, 1), run(0x900, 0x906, 2)];
+        let ranges = paragraph_style_ranges(&fkp, &pieces, &word_doc, 0x0409, &[]);
+        assert_eq!(ranges, [(0, 6, 2), (6, 9, 1)]);
     }
 
     /// A fast-saved layout: many pieces whose bytes are out of CP order,
