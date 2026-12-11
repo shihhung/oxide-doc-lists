@@ -125,10 +125,13 @@ pub fn style_name_for_istd(styles: &[StyleDef], istd: u16) -> Option<String> {
     styles.get(usize::from(istd))?.display_name.clone()
 }
 
-/// The longest `istdBase` chain followed when resolving a style's heading
-/// level. Real style sheets nest a handful of levels; the bound is what ends a
-/// cyclic chain (or a hostile one thousands deep) without a visited set, and
-/// it caps the work per paragraph.
+/// The longest `istdBase` chain followed: 32 styles, for a style's heading
+/// level, list, font, and strikethrough and hidden text. Real style sheets nest
+/// a handful of levels; the bound is what ends a cyclic chain (or a hostile one
+/// thousands deep) without a visited set, and it caps the work per paragraph.
+/// Past it, a heading level, list or font is taken as none, and a style's
+/// strikethrough and hidden text are not known ([`style_toggle_values`] is
+/// `None`, reported as `UnreadFkpPages::styles_unresolved`).
 const MAX_STYLE_CHAIN: usize = 32;
 
 /// The styles read from an STSH, and why the read fell short, if it did.
