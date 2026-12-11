@@ -356,7 +356,7 @@ fn build_streams(
     let total_chars = units.len() as u32;
     // Text lives after the FIB pages (0..FIB_PAGES) and the N FKP pages.
     // Text lives after the FIB page (page 0) and the N FKP pages (pages 1..N).
-    // A CHPX FKP page holds at most 63 runs the reader accepts.
+    // A CHPX FKP page holds at most 0x65 runs ([MS-DOC] ChpxFkp).
     const CHPX_RUNS_PER_PAGE: usize = 60;
     let chpx_pages = tweaks.chpx_runs.div_ceil(CHPX_RUNS_PER_PAGE);
     let text_offset = ((n + chpx_pages + FIB_PAGES) as u32) * 512;

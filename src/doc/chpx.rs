@@ -20,6 +20,7 @@
 //!
 //! The `grpprl` is decoded by [`super::sprm::extract_chp_props`].
 
+use super::papx::{UnreadFkpPages, walk_fkp_index};
 use super::piece_table::Piece;
 use super::sprm::{ChpProps, extract_chp_props};
 
@@ -38,61 +39,34 @@ pub struct FkpRun {
 ///
 /// `word_doc` is the WordDocument stream (where FKP pages live);
 /// `table_stream` holds the PlcBteChpx itself. Returns one `FkpRun` per
-/// character run across all pages, in no particular order.
+/// character run across all pages, in no particular order, and the pages
+/// not read. The walk is bounded the same way as `parse_papx_paragraphs`
+/// (AGENTS.md rule 6): see [`walk_fkp_index`].
 pub fn parse_chpx_runs(
     word_doc: &[u8],
     table_stream: &[u8],
     fc_plcf_bte_chpx: u32,
     lcb_plcf_bte_chpx: u32,
-) -> Vec<FkpRun> {
-    let start = fc_plcf_bte_chpx as usize;
-    if lcb_plcf_bte_chpx < 4 || start + 4 > table_stream.len() {
-        return Vec::new();
-    }
-    let end = (start + lcb_plcf_bte_chpx as usize).min(table_stream.len());
-    let plc = &table_stream[start..end];
-
-    // PlcBteChpx: (n+1) u32 FCs, then n u32 PnFkpChpx. n = (lcb - 4) / 8.
-    let n = (plc.len().saturating_sub(4)) / 8;
-    if n == 0 {
-        return Vec::new();
-    }
-    let fc_arr = (n + 1) * 4;
-    if fc_arr + n * 4 > plc.len() {
-        return Vec::new();
-    }
-
-    // Bound the FKP walk the same way `parse_papx_paragraphs` does: a
-    // malformed PlcBteChpx must not drive unbounded/repeated page parsing
-    // (AGENTS.md rule 6).
-    let max_pages = word_doc.len() / 512;
-    let n = n.min(max_pages);
-
+) -> (Vec<FkpRun>, UnreadFkpPages) {
     let mut out = Vec::new();
-    let mut visited = std::collections::HashSet::with_capacity(n.min(64));
-    for i in 0..n {
-        let pn_bte = u32::from_le_bytes([
-            plc[fc_arr + i * 4],
-            plc[fc_arr + i * 4 + 1],
-            plc[fc_arr + i * 4 + 2],
-            plc[fc_arr + i * 4 + 3],
-        ]);
-        let pn = (pn_bte & 0x003F_FFFF) as usize;
-        if !visited.insert(pn) {
-            continue;
-        }
-        if let Some(page) = word_doc.get(pn * 512..pn * 512 + 512) {
-            parse_fkp_page(page, &mut out);
-        }
-    }
-    out
+    let unread =
+        walk_fkp_index(word_doc, table_stream, fc_plcf_bte_chpx, lcb_plcf_bte_chpx, |page| {
+            parse_fkp_page(page, &mut out)
+        });
+    (out, unread)
 }
 
+/// [MS-DOC] ChpxFkp: `crun` MUST be at least 0x01 and MUST NOT exceed 0x65,
+/// as more would not fit `rgfc` and `rgb` in the 512-byte page.
+const CHPX_FKP_MAX_CRUN: usize = 0x65;
+
 /// Parse a single 512-byte CHPX FKP page, appending `FkpRun`s to `out`.
-fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpRun>) {
+/// Returns `false`, adding nothing, for a page whose run count is outside
+/// what [MS-DOC] ChpxFkp allows.
+fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpRun>) -> bool {
     let crun = page[511] as usize;
-    if crun == 0 || crun >= 64 {
-        return;
+    if crun == 0 || crun > CHPX_FKP_MAX_CRUN {
+        return false;
     }
 
     // rgfc: crun + 1 u32 file positions.
@@ -100,7 +74,7 @@ fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpRun>) {
     let mut pos = 0usize;
     for _ in 0..=crun {
         if pos + 4 > page.len() {
-            return;
+            return false;
         }
         rgfc.push(u32::from_le_bytes([page[pos], page[pos + 1], page[pos + 2], page[pos + 3]]));
         pos += 4;
@@ -127,6 +101,7 @@ fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpRun>) {
             grpprl,
         });
     }
+    true
 }
 
 /// Extract the CHP `grpprl` from a page at the given word offset.
@@ -435,7 +410,7 @@ mod tests {
         plc.extend_from_slice(&1024u32.to_le_bytes());
         plc.extend_from_slice(&0u32.to_le_bytes()); // page 0
 
-        let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
+        let (runs, _) = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let deleted = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6);
         assert_eq!(deleted, vec![(3, 6)]);
 
@@ -444,7 +419,7 @@ mod tests {
         let vanish_grpprl = [0x3C, 0x08, 0x01];
         page[400] = vanish_grpprl.len() as u8;
         page[401..401 + vanish_grpprl.len()].copy_from_slice(&vanish_grpprl);
-        let runs = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
+        let (runs, _) = parse_chpx_runs(&page, &plc, 0, plc.len() as u32);
         let hidden = resolve_excluded_cp_ranges_from_runs(&runs, &pieces, 6);
         assert_eq!(hidden, vec![(3, 6)]);
     }
@@ -663,6 +638,127 @@ mod tests {
         assert_eq!(merge_ranges(vec![]), Vec::<(u32, u32)>::new());
     }
 
+    /// A ChpxFkp page with `crun` runs of one character each, no Chpx.
+    fn chpx_page_with_runs(crun: usize) -> Vec<u8> {
+        let mut page = vec![0u8; 512];
+        // rgfc fits for any crun up to 0x65: 4 * 0x66 + 0x65 = 509 < 511.
+        for k in 0..=crun.min(0x65) {
+            page[4 * k..4 * k + 4].copy_from_slice(&(0x800 + 2 * k as u32).to_le_bytes());
+        }
+        page[511] = crun as u8;
+        page
+    }
+
+    /// A PlcBteChpx naming `pages` in order (its FCs are not read by the walk).
+    fn plc_naming(pages: &[u32]) -> Vec<u8> {
+        let mut plc = Vec::new();
+        for i in 0..=pages.len() {
+            plc.extend_from_slice(&(0x800 + i as u32).to_le_bytes());
+        }
+        for pn in pages {
+            plc.extend_from_slice(&pn.to_le_bytes());
+        }
+        plc
+    }
+
+    /// [MS-DOC] ChpxFkp allows `crun` up to 0x65: a page at the maximum is
+    /// read in full; one past it, or 0, is not read and is counted.
+    #[test]
+    fn test_chpx_page_run_count_limit_follows_the_spec() {
+        let mut out = Vec::new();
+        assert!(parse_fkp_page(&chpx_page_with_runs(0x65), &mut out));
+        assert_eq!(out.len(), 0x65);
+        assert_eq!(out[0x64].fc_start, 0x800 + 2 * 0x64);
+        assert_eq!(out[0x64].fc_end, 0x800 + 2 * 0x65);
+        // 64 runs, the old cut-off, is well within the limit.
+        out.clear();
+        assert!(parse_fkp_page(&chpx_page_with_runs(64), &mut out));
+        assert_eq!(out.len(), 64);
+        for crun in [0, 0x66, 0xFF] {
+            out.clear();
+            assert!(!parse_fkp_page(&chpx_page_with_runs(crun), &mut out), "crun {crun:#x}");
+            assert!(out.is_empty(), "crun {crun:#x}");
+        }
+
+        // Through the index walk: pages 0 and 1 read, 2 (0x66) and 3 (0)
+        // not read and counted.
+        let mut word_doc = Vec::new();
+        for crun in [0x65, 1, 0x66, 0] {
+            word_doc.extend_from_slice(&chpx_page_with_runs(crun));
+        }
+        let plc = plc_naming(&[0, 1, 2, 3]);
+        let (runs, unread) = parse_chpx_runs(&word_doc, &plc, 0, plc.len() as u32);
+        assert_eq!(runs.len(), 0x65 + 1);
+        assert_eq!(
+            unread,
+            UnreadFkpPages {
+                pages: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// A page the index names that lies outside the WordDocument stream is
+    /// counted once, however often the index names it.
+    #[test]
+    fn test_chpx_page_outside_the_stream_is_counted_once() {
+        let mut word_doc = chpx_page_with_runs(1);
+        word_doc.extend_from_slice(&chpx_page_with_runs(1));
+        // Pages 0 and 1 exist; 7 does not, and is named twice.
+        let plc = plc_naming(&[0, 7, 7]);
+        let (runs, unread) = parse_chpx_runs(&word_doc, &plc, 0, plc.len() as u32);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(unread.pages, 1);
+        assert!(!unread.index_damaged && !unread.set_aside);
+    }
+
+    /// An index naming more pages than the stream holds stops at that many
+    /// entries; the distinct pages named after that are counted, pages
+    /// named again are not.
+    #[test]
+    fn test_chpx_pages_past_what_the_stream_holds_are_counted() {
+        let word_doc = [chpx_page_with_runs(1), chpx_page_with_runs(1)].concat();
+        // Two physical pages: entries 0 and 1 are read (page 0 twice), the
+        // rest are not: pages 1 and 5 are new, page 0 again is not.
+        let plc = plc_naming(&[0, 0, 1, 5, 0, 5]);
+        let (runs, unread) = parse_chpx_runs(&word_doc, &plc, 0, plc.len() as u32);
+        assert_eq!(runs.len(), 1, "only page 0 is read");
+        assert_eq!(unread.pages, 2);
+        assert!(!unread.index_damaged);
+    }
+
+    /// An index too short to name a page, or outside the table stream,
+    /// reads nothing and says the index is damaged; one that runs past the
+    /// end of the stream reads what is there and says so too.
+    #[test]
+    fn test_chpx_damaged_index_is_reported() {
+        let word_doc = chpx_page_with_runs(1);
+        let plc = plc_naming(&[0]);
+        let whole = plc.len() as u32;
+
+        for (fc, lcb) in [(0, 3), (0, 4), (0, 11), (whole, whole), (whole - 3, 12)] {
+            let (runs, unread) = parse_chpx_runs(&word_doc, &plc, fc, lcb);
+            assert!(runs.is_empty(), "fc {fc} lcb {lcb}");
+            assert_eq!(
+                unread,
+                UnreadFkpPages {
+                    index_damaged: true,
+                    ..Default::default()
+                },
+                "fc {fc} lcb {lcb}"
+            );
+        }
+
+        // Declared one entry longer than the table stream holds.
+        let (runs, unread) = parse_chpx_runs(&word_doc, &plc, 0, whole + 8);
+        assert_eq!(runs.len(), 1);
+        assert!(unread.index_damaged);
+        assert_eq!(unread.pages, 0);
+
+        let (_, unread) = parse_chpx_runs(&word_doc, &plc, 0, whole);
+        assert!(unread.all_read());
+    }
+
     /// Regression (AGENTS.md rule 6): many PnFkpChpx entries pointing at the
     /// same page must parse that page once, not repeatedly.
     #[test]
@@ -682,7 +778,8 @@ mod tests {
             plc.extend_from_slice(&0u32.to_le_bytes());
         }
 
-        let out = parse_chpx_runs(&word_doc, &plc, 0, plc.len() as u32);
+        let (out, unread) = parse_chpx_runs(&word_doc, &plc, 0, plc.len() as u32);
+        assert!(unread.all_read(), "a page named again is not a page unread: {unread:?}");
         assert_eq!(out.len(), 1, "same page referenced 1000× must parse once, not 1000×");
     }
 }

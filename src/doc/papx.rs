@@ -98,64 +98,134 @@ pub struct DocParagraph {
     pub cp_end: u32,
 }
 
+/// How much of one formatting-page index went unread: the PlcBteChpx
+/// (character formatting) or the PlcfBtePapx (paragraph formatting).
+///
+/// Each 512-byte page the index names that the reader skipped leaves the
+/// text it covers with the default formatting, as if it had none; this
+/// says how much of that happened, so a caller can tell "plain text"
+/// apart from "formatting not read".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnreadFkpPages {
+    /// Distinct pages the index names that were not read: the page lies
+    /// outside the WordDocument stream, its run count is 0 or above the
+    /// [MS-DOC] maximum (ChpxFkp `crun` 0x65, PapxFkp `cpara` 0x1D), or the
+    /// index names more pages than the stream can hold and the walk stopped
+    /// there. A page the index names again is read once and not counted.
+    pub pages: usize,
+    /// The index itself could not be read in full: it is shorter than one
+    /// entry, starts outside the table stream, or runs past its end. How
+    /// many pages it names is then not known, so [`Self::pages`] counts
+    /// only those that could be named; when the index starts outside the
+    /// stream or is too short, nothing of this kind of formatting was read.
+    pub index_damaged: bool,
+    /// Every page was read, then all of it was set aside because mapping
+    /// it to the piece table would take too long (the document's
+    /// warnings say so too). Nothing of this kind of formatting is used.
+    pub set_aside: bool,
+}
+
+impl UnreadFkpPages {
+    /// `true` when every page the index names was read and used.
+    pub fn all_read(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Walk a PlcBteChpx or PlcfBtePapx at `fc`/`lcb` in `table_stream`, handing
+/// each distinct page it names in `word_doc` to `parse_page`, which returns
+/// `false` for a page it did not read. Returns what went unread.
+///
+/// Both indexes have the same shape: `(n+1)` u32 FCs, then `n` u32 entries
+/// whose low 22 bits are a page number; `n = (lcb - 4) / 8`.
+pub(crate) fn walk_fkp_index(
+    word_doc: &[u8],
+    table_stream: &[u8],
+    fc: u32,
+    lcb: u32,
+    mut parse_page: impl FnMut(&[u8]) -> bool,
+) -> UnreadFkpPages {
+    let mut unread = UnreadFkpPages::default();
+    let start = fc as usize;
+    if lcb < 4 || start + 4 > table_stream.len() {
+        unread.index_damaged = true;
+        return unread;
+    }
+    let declared_end = start.saturating_add(lcb as usize);
+    if declared_end > table_stream.len() {
+        unread.index_damaged = true;
+    }
+    let end = declared_end.min(table_stream.len());
+    let plc = &table_stream[start..end];
+
+    let n = (plc.len().saturating_sub(4)) / 8;
+    let fc_arr = (n + 1) * 4; // size of the FC array
+    if n == 0 || fc_arr + n * 4 > plc.len() {
+        unread.index_damaged = true;
+        return unread;
+    }
+    let page_number = |i: usize| {
+        let at = fc_arr + i * 4;
+        // Low 22 bits are the page number; high bits are reserved.
+        (u32::from_le_bytes([plc[at], plc[at + 1], plc[at + 2], plc[at + 3]]) & 0x003F_FFFF)
+            as usize
+    };
+
+    // Bound the walk against a malformed index. Every entry names a 512-byte
+    // page, so there can be at most `word_doc.len() / 512` distinct physical
+    // pages; read no more entries than that, and skip any page already
+    // visited. Without this, a hostile document could list many entries
+    // pointing at the same (or many) pages and force repeated/again-large
+    // parsing without bound (AGENTS.md rule 6: no input may hang or run away).
+    let max_pages = word_doc.len() / 512;
+    let read = n.min(max_pages);
+
+    let mut visited = std::collections::HashSet::with_capacity(read.min(64));
+    for i in 0..read {
+        let pn = page_number(i);
+        if !visited.insert(pn) {
+            continue; // same page named again — parsed once already
+        }
+        let parsed = word_doc
+            .get(pn * 512..pn * 512 + 512)
+            .is_some_and(&mut parse_page);
+        if !parsed {
+            unread.pages += 1;
+        }
+    }
+    // The entries past the clamp are not read; count the distinct pages they
+    // name. One pass over the index, as reading it already is.
+    for i in read..n {
+        if visited.insert(page_number(i)) {
+            unread.pages += 1;
+        }
+    }
+    unread
+}
+
 /// Parse every PAPX FKP page referenced by the PlcfBtePapx.
 ///
 /// `word_doc` is the WordDocument stream (where FKP pages live);
 /// `table_stream` holds the PlcfBtePapx itself. Returns one `FkpParagraph`
 /// per paragraph across all pages, in no particular order — callers filter
-/// to the main-text range and sort by `fc_start`.
+/// to the main-text range and sort by `fc_start` — and the pages not read.
 pub fn parse_papx_paragraphs(
     word_doc: &[u8],
     table_stream: &[u8],
     fc_plcf_bte_papx: u32,
     lcb_plcf_bte_papx: u32,
-) -> Vec<FkpParagraph> {
-    let start = fc_plcf_bte_papx as usize;
-    if lcb_plcf_bte_papx < 4 || start + 4 > table_stream.len() {
-        return Vec::new();
-    }
-    let end = (start + lcb_plcf_bte_papx as usize).min(table_stream.len());
-    let plc = &table_stream[start..end];
-
-    // PlcfBtePapx: (n+1) u32 FCs, then n u32 BTEs. n = (lcb - 4) / 8.
-    let n = (plc.len().saturating_sub(4)) / 8;
-    if n == 0 {
-        return Vec::new();
-    }
-    let cp_arr = (n + 1) * 4; // size of the FC array
-    if cp_arr + n * 4 > plc.len() {
-        return Vec::new();
-    }
-
-    // Bound the FKP walk against a malformed PlcfBtePapx. Every BTE names a
-    // 512-byte page, so there can be at most `word_doc.len() / 512` distinct
-    // physical pages; clamp `n` to that, and skip any page we have already
-    // visited. Without this, a hostile document could list many BTEs pointing
-    // at the same (or many) pages and force repeated/again-large parsing
-    // without bound (AGENTS.md rule 6: no input may hang or run away).
-    let max_pages = word_doc.len() / 512;
-    let n = n.min(max_pages);
-
+) -> (Vec<FkpParagraph>, UnreadFkpPages) {
     let mut out = Vec::new();
-    let mut visited = std::collections::HashSet::with_capacity(n.min(64));
-    for i in 0..n {
-        let bte = u32::from_le_bytes([
-            plc[cp_arr + i * 4],
-            plc[cp_arr + i * 4 + 1],
-            plc[cp_arr + i * 4 + 2],
-            plc[cp_arr + i * 4 + 3],
-        ]);
-        // Low 22 bits are the page number; high bits are reserved.
-        let pn = (bte & 0x003F_FFFF) as usize;
-        if !visited.insert(pn) {
-            continue; // same page referenced again — parsed once already
-        }
-        if let Some(page) = word_doc.get(pn * 512..pn * 512 + 512) {
-            parse_fkp_page(page, &mut out);
-        }
-    }
-    out
+    let unread =
+        walk_fkp_index(word_doc, table_stream, fc_plcf_bte_papx, lcb_plcf_bte_papx, |page| {
+            parse_fkp_page(page, &mut out)
+        });
+    (out, unread)
 }
+
+/// [MS-DOC] PapxFkp: `cpara` MUST be at least 0x01 and MUST NOT exceed 0x1D,
+/// as more would not fit `rgfc` and `rgbx` in the 512-byte page.
+const PAPX_FKP_MAX_CPARA: usize = 0x1D;
 
 /// Fixed allowance added to the `Data`-stream-proportional expansion budget.
 const HUGE_PAPX_ALLOWANCE: usize = 1 << 20;
@@ -197,10 +267,12 @@ pub fn resolve_huge_papx(paragraphs: &mut [FkpParagraph], data: &[u8]) -> usize 
 }
 
 /// Parse a single 512-byte PAPX FKP page, appending `FkpParagraph`s to `out`.
-fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpParagraph>) {
+/// Returns `false`, adding nothing, for a page whose paragraph count is
+/// outside what [MS-DOC] PapxFkp allows.
+fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpParagraph>) -> bool {
     let crun = page[511] as usize;
-    if crun == 0 || crun >= 64 {
-        return;
+    if crun == 0 || crun > PAPX_FKP_MAX_CPARA {
+        return false;
     }
 
     // rgfc: crun + 1 u32 file positions.
@@ -208,7 +280,7 @@ fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpParagraph>) {
     let mut pos = 0usize;
     for _ in 0..=crun {
         if pos + 4 > page.len() {
-            return;
+            return false;
         }
         rgfc.push(u32::from_le_bytes([page[pos], page[pos + 1], page[pos + 2], page[pos + 3]]));
         pos += 4;
@@ -239,6 +311,7 @@ fn parse_fkp_page(page: &[u8], out: &mut Vec<FkpParagraph>) {
             istd: papx.istd,
         });
     }
+    true
 }
 
 /// Extract the PAP `grpprl` (and header `istd`) from a page at the given word
@@ -1774,6 +1847,60 @@ mod tests {
         assert!(result.is_ok(), "the FC walk must not overflow on a huge declared CP range");
     }
 
+    /// A PapxFkp page with `cpara` one-character paragraphs, no PAPX.
+    fn papx_page_with_paragraphs(cpara: usize) -> Vec<u8> {
+        let mut page = vec![0u8; 512];
+        for k in 0..=cpara.min(0x1D) {
+            page[4 * k..4 * k + 4].copy_from_slice(&(0x800 + 2 * k as u32).to_le_bytes());
+        }
+        page[511] = cpara as u8;
+        page
+    }
+
+    /// [MS-DOC] PapxFkp allows `cpara` up to 0x1D: a page at the maximum is
+    /// read in full; one past it, or 0, is not read and is counted.
+    #[test]
+    fn test_papx_page_paragraph_count_limit_follows_the_spec() {
+        let mut out = Vec::new();
+        assert!(parse_fkp_page(&papx_page_with_paragraphs(0x1D), &mut out));
+        assert_eq!(out.len(), 0x1D);
+        assert_eq!(out[0x1C].fc_end, 0x800 + 2 * 0x1D);
+        for cpara in [0, 0x1E, 63] {
+            out.clear();
+            assert!(!parse_fkp_page(&papx_page_with_paragraphs(cpara), &mut out), "{cpara:#x}");
+            assert!(out.is_empty(), "cpara {cpara:#x}");
+        }
+
+        let word_doc = [
+            papx_page_with_paragraphs(0x1D),
+            papx_page_with_paragraphs(0x1E),
+            papx_page_with_paragraphs(0),
+        ]
+        .concat();
+        let mut plc = Vec::new();
+        for i in 0..=3u32 {
+            plc.extend_from_slice(&(0x800 + i).to_le_bytes());
+        }
+        for pn in 0..3u32 {
+            plc.extend_from_slice(&pn.to_le_bytes());
+        }
+        let (out, unread) = parse_papx_paragraphs(&word_doc, &plc, 0, plc.len() as u32);
+        assert_eq!(out.len(), 0x1D);
+        assert_eq!(
+            unread,
+            UnreadFkpPages {
+                pages: 2,
+                ..Default::default()
+            }
+        );
+
+        // The paragraph index is walked like the character one: a damaged
+        // index is reported the same way.
+        let (out, unread) = parse_papx_paragraphs(&word_doc, &plc, plc.len() as u32, 12);
+        assert!(out.is_empty());
+        assert!(unread.index_damaged);
+    }
+
     /// Regression (AGENTS.md rule 6): a PlcfBtePapx listing many BTEs that all
     /// reference the same FKP page must not cause unbounded repeated parsing.
     /// The walk dedupes visited pages and clamps `n` to the number of physical
@@ -1797,7 +1924,8 @@ mod tests {
             plc.extend_from_slice(&0u32.to_le_bytes());
         }
 
-        let out = parse_papx_paragraphs(&word_doc, &plc, 0, plc.len() as u32);
+        let (out, unread) = parse_papx_paragraphs(&word_doc, &plc, 0, plc.len() as u32);
+        assert!(unread.all_read(), "a page named again is not a page unread: {unread:?}");
         // Despite 1000 BTEs, only the single physical page is parsed once.
         assert_eq!(out.len(), 1, "same page referenced 1000× must parse once, not 1000×");
     }

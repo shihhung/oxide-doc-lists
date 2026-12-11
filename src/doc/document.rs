@@ -14,8 +14,8 @@ use super::fonts::{SymbolRuns, parse_symbol_fonts};
 use super::images::{DocImage, extract_images_diagnosed};
 use super::list_format::ListFormatting;
 use super::papx::{
-    DocParagraph, build_paragraphs_symbols, paragraph_style_ranges, parse_papx_paragraphs,
-    resolve_huge_papx, runs_work_too_large,
+    DocParagraph, UnreadFkpPages, build_paragraphs_symbols, paragraph_style_ranges,
+    parse_papx_paragraphs, resolve_huge_papx, runs_work_too_large,
 };
 use super::piece_table::{
     ParsedPieces, Piece, covers_declared_length, extract_text_range_excluding_symbols,
@@ -133,6 +133,12 @@ pub struct DocDocument {
     /// counts that disagree with its chains, streams shorter than their
     /// declared size). Reach `Metadata::warnings`.
     warnings: crate::core::notice::Notices,
+    /// The PlcBteChpx pages (character formatting) of the main document
+    /// that went unread.
+    character_pages_unread: UnreadFkpPages,
+    /// The PlcfBtePapx pages (paragraph formatting) of the main document
+    /// that went unread.
+    paragraph_pages_unread: UnreadFkpPages,
 }
 
 /// One of the subdocuments stored after the main text in a `.doc`.
@@ -376,10 +382,12 @@ impl DocDocument {
         // consumer) since both the deleted-revision-mark filter below and
         // `build_paragraphs`'s per-run character formatting
         // need it, and a CHPX FKP walk is not cheap to repeat.
-        let mut chpx_runs = if fib.fc_plcf_bte_chpx != 0 && fib.lcb_plcf_bte_chpx != 0 {
+        let (mut chpx_runs, mut character_pages_unread) = if fib.fc_plcf_bte_chpx != 0
+            && fib.lcb_plcf_bte_chpx != 0
+        {
             parse_chpx_runs(&word_doc, &table_stream, fib.fc_plcf_bte_chpx, fib.lcb_plcf_bte_chpx)
         } else {
-            Vec::new()
+            (Vec::new(), UnreadFkpPages::default())
         };
         // Mapping every run to the pieces it overlaps is runs x pieces for a
         // file whose pieces are piled on the same bytes. Such a file keeps its
@@ -387,6 +395,7 @@ impl DocDocument {
         // exclusion, and says so.
         if runs_work_too_large(&pieces, chpx_runs.iter().map(|r| (r.fc_start, r.fc_end))) {
             chpx_runs.clear();
+            character_pages_unread.set_aside = true;
             work_warnings.push(
                 crate::options::DamageKind::Recovered,
                 "the pieces of this file are laid out so that reading its character formatting \
@@ -533,17 +542,20 @@ impl DocDocument {
         // The Data stream (if present) holds the pictures, decoded lazily, and
         // the property lists of paragraphs whose PAPX is too large to fit.
         let data_stream = cfb.open_stream("Data").unwrap_or_default();
+        let mut paragraph_pages_unread = UnreadFkpPages::default();
         let paragraphs = if fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
-            let mut fkp = parse_papx_paragraphs(
+            let (mut fkp, unread) = parse_papx_paragraphs(
                 &word_doc,
                 &table_stream,
                 fib.fc_plcf_bte_papx,
                 fib.lcb_plcf_bte_papx,
             );
+            paragraph_pages_unread = unread;
             let unresolved = resolve_huge_papx(&mut fkp, &data_stream);
             let too_large =
                 runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end)));
             if too_large {
+                paragraph_pages_unread.set_aside = true;
                 work_warnings.push(
                     crate::options::DamageKind::Recovered,
                     "the pieces of this file are laid out so that reading its paragraphs would \
@@ -629,6 +641,8 @@ impl DocDocument {
             comments,
             ole_objects,
             warnings,
+            character_pages_unread,
+            paragraph_pages_unread,
         })
     }
 
@@ -727,6 +741,8 @@ impl DocDocument {
             comments: Vec::new(),
             ole_objects: super::ole_objects::extract_ole_objects(cfb),
             warnings,
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
         })
     }
 
@@ -779,6 +795,8 @@ impl DocDocument {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
         })
     }
 
@@ -973,6 +991,28 @@ impl DocDocument {
             .collect()
     }
 
+    /// The character-formatting pages (PlcBteChpx) of the main document
+    /// that were not read: the text they cover reads with the default
+    /// character formatting. See [`UnreadFkpPages`] for each cause.
+    ///
+    /// Word 97 and later only. Word 6.0/95 and Word 1.x/2.0 files report
+    /// nothing unread here: their reader does not read character
+    /// formatting at all. A file whose header declares no PlcBteChpx has
+    /// no pages to miss and reports nothing either.
+    pub fn character_pages_unread(&self) -> UnreadFkpPages {
+        self.character_pages_unread
+    }
+
+    /// The paragraph-formatting pages (PlcfBtePapx) of the main document
+    /// that were not read: the paragraphs they cover have the default
+    /// paragraph properties (no table, list or heading). See
+    /// [`UnreadFkpPages`] for each cause.
+    ///
+    /// Word 97 and later only, as [`Self::character_pages_unread`].
+    pub fn paragraph_pages_unread(&self) -> UnreadFkpPages {
+        self.paragraph_pages_unread
+    }
+
     /// Structured main-text paragraphs with PAP flags (table / list).
     ///
     /// Empty when the document has no PAPX FKP, in which case callers fall
@@ -1020,7 +1060,7 @@ fn symbol_runs(
     });
     let paragraphs =
         if style_names_symbol_font && fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
-            let fkp =
+            let (fkp, _) =
                 parse_papx_paragraphs(word_doc, table, fib.fc_plcf_bte_papx, fib.lcb_plcf_bte_papx);
             if runs_work_too_large(pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
                 Vec::new()
@@ -1278,7 +1318,7 @@ fn embedded_word_main_text<R: Read + Seek>(
         notes.push(budget.notice());
     }
     let mut chpx_runs = if fib.fc_plcf_bte_chpx != 0 && fib.lcb_plcf_bte_chpx != 0 {
-        parse_chpx_runs(&word_doc, &table_stream, fib.fc_plcf_bte_chpx, fib.lcb_plcf_bte_chpx)
+        parse_chpx_runs(&word_doc, &table_stream, fib.fc_plcf_bte_chpx, fib.lcb_plcf_bte_chpx).0
     } else {
         Vec::new()
     };
@@ -1859,6 +1899,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -1902,6 +1944,8 @@ mod tests {
             text: "Body".into(),
             paragraphs: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
         };
         let ir = crate::convert_doc::doc_to_ir(&doc);
         assert!(ir.metadata.text_truncated);
@@ -1938,6 +1982,8 @@ mod tests {
             text: "Body".into(),
             paragraphs: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
         };
         let text = doc.plain_text();
         assert_eq!(text, "Body\n[Embedded Equation Editor/MathType Object]\n");
@@ -1966,6 +2012,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -1991,6 +2039,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2022,6 +2072,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2053,6 +2105,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2080,6 +2134,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2115,6 +2171,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2138,6 +2196,8 @@ mod tests {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
+            character_pages_unread: UnreadFkpPages::default(),
+            paragraph_pages_unread: UnreadFkpPages::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),

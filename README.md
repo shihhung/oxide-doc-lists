@@ -5,9 +5,10 @@ A fork of [OfficeOxide](https://github.com/yfedoseev/office_oxide) 0.1.17. It is
 What this fork changes, and nothing more:
 
 - `DocDocument::paragraph_list_info()` gives, for each main-text paragraph of a legacy Word file (.doc), its text, terminating mark, table flags, the list it belongs to and its level (its own and its style's), its style, its outline level and, for a table row end, each cell's vertical merge. The style sheet keeps each style's list and level.
+- A .doc formatting page is read up to the run count [MS-DOC] allows: a character-formatting page (ChpxFkp) with up to 0x65 runs, a paragraph-formatting page (PapxFkp) with up to 0x1D paragraphs. OfficeOxide 0.1.17 skips a page with 64 runs or more, so the text on a character-formatting page of 64 to 101 runs read with no formatting (no bold, no strike-through, hidden and deleted text kept); a paragraph-formatting page of 30 to 63 paragraphs, which [MS-DOC] does not allow, is now skipped. `DocDocument::character_pages_unread()` and `paragraph_pages_unread()` say how many pages were still not read, and why (`UnreadFkpPages`).
 - The package is renamed `oxide-doc-lists`, as the OfficeOxide trademark policy asks of modified versions (see `TRADEMARKS.md`). The library target, the C symbols and the language bindings keep their names, so the code in this repository builds as it did. The CLI and MCP crates are not built from this fork: they are left out of the workspace.
 
-Everything OfficeOxide already gives reads as it does in 0.1.17: the new function only exposes data the parser already holds. Known upstream behaviour is left as it is, for example the LSTF flag read at byte 24 where [MS-DOC] puts it at byte 26.
+Everything else OfficeOxide already gives reads as it does in 0.1.17. Known upstream behaviour is left as it is, for example the LSTF flag read at byte 24 where [MS-DOC] puts it at byte 26.
 
 License: the same as OfficeOxide, `MIT OR Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`, `NOTICE`). The original README follows.
 

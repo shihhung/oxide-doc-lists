@@ -41,6 +41,7 @@ pub use images::{DocImage, ImageFormat};
 pub(crate) use list_format::ListFormatting;
 pub use ole_objects::EmbeddedOleObject;
 pub(crate) use papx::DocParagraph;
+pub use papx::UnreadFkpPages;
 pub(crate) use piece_table::HyperlinkSpan;
 #[cfg(test)]
 pub(crate) use sprm::TapCellInfo;
