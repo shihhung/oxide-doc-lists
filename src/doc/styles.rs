@@ -17,7 +17,7 @@
 use super::{
     MAX_OUTLINE_LEVEL, OutlineLevel,
     fib::Fib,
-    sprm::{extract_chp_props, extract_pap_props},
+    sprm::{StyleToggles, ToggleValues, extract_chp_props, extract_pap_props},
 };
 
 /// One style definition, indexed by `istd`.
@@ -53,6 +53,15 @@ pub struct StyleDef {
     /// when it states none. Read by nothing in this crate.
     pub own_ilfo: Option<i16>,
     pub own_ilvl: Option<u8>,
+    /// What the style's own `UpxChpx` does to strikethrough, double
+    /// strikethrough and hidden text ([`StyleToggles`]), over the style it
+    /// is based on.
+    pub own_toggles: StyleToggles,
+    /// The style's own character properties could not be read: its kind is
+    /// a table or numbering style, which this reader does not apply to
+    /// characters, or its `UpxChpx` runs past the `STD`. What it gives
+    /// [`style_toggle_values`] is then not known.
+    pub own_toggles_unread: bool,
 }
 
 /// `StdfBase.stk` of a paragraph style ([MS-DOC] §2.9.253).
@@ -327,6 +336,7 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
         } else {
             0
         };
+        let own_chpx = style_own_chpx(std, cb_std_base);
         styles.push(StyleDef {
             sti,
             name,
@@ -337,6 +347,12 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
             display_name: None,
             own_ilfo: style_own_list(std, cb_std_base).0,
             own_ilvl: style_own_list(std, cb_std_base).1,
+            own_toggles: own_chpx
+                .ok()
+                .flatten()
+                .map(StyleToggles::of)
+                .unwrap_or_default(),
+            own_toggles_unread: own_chpx.is_err(),
         });
         pos += cb_std;
         // LPStd entries are stored on even-byte boundaries and `cbStd` does NOT
@@ -490,44 +506,101 @@ pub fn style_list_for_istd(styles: &[StyleDef], istd: u16) -> (Option<i16>, Opti
 /// `STK_CHARACTER`: `StdfBase.stk` of a character style ([MS-DOC] §2.9.253).
 const STK_CHARACTER: u16 = 2;
 
-/// The font a style's own `UpxChpx` gives characters outside U+0020..U+007F.
+/// `StdfBase.stk` of a table and of a numbering style ([MS-DOC] §2.9.253).
+const STK_TABLE: u16 = 3;
+const STK_NUMBERING: u16 = 4;
+
+/// A style's own `UpxChpx`: its character `grpprl`.
 ///
 /// After the name come `cupx` `LPUpx` entries (`cbUpx(u16)`, then `cbUpx`
 /// bytes, each starting on an even offset within the `STD`, [MS-DOC] §2.9.258).
 /// A paragraph style holds a `UpxPapx` then a `UpxChpx`; a character style
 /// holds a `UpxChpx` only. The `UpxChpx` is a bare character `grpprl`
-/// ([MS-DOC] §2.9.328). Any bound that does not hold yields `None`.
-fn style_own_ftc_other(std: &[u8], cb_std_base: usize) -> Option<u16> {
+/// ([MS-DOC] §2.9.328). `Ok(None)` for a style that has none: an empty
+/// slot, or one whose `cupx` stops before it. `Err` for a table or
+/// numbering style, whose character properties this reader does not apply,
+/// and for any bound that does not hold.
+fn style_own_chpx(std: &[u8], cb_std_base: usize) -> Result<Option<&[u8]>, ()> {
     if std.len() < 6 {
-        return None;
+        return Ok(None);
     }
     let stk = u16::from_le_bytes([std[2], std[3]]) & 0x000F;
     let cupx = usize::from(u16::from_le_bytes([std[4], std[5]]) & 0x000F);
     let chpx_index = match stk {
         STK_PARAGRAPH => 1,
         STK_CHARACTER => 0,
-        _ => return None,
+        STK_TABLE | STK_NUMBERING => return Err(()),
+        _ => return Ok(None),
     };
     if cupx <= chpx_index {
-        return None;
+        return Ok(None);
     }
-    let cch = usize::from(u16::from_le_bytes(
-        std.get(cb_std_base..cb_std_base.checked_add(2)?)?
-            .try_into()
-            .ok()?,
-    ));
-    let mut at = cb_std_base.checked_add(2 + 2 * cch + 2)?;
-    for index in 0..=chpx_index {
-        at += at % 2;
-        let cb_upx =
-            usize::from(u16::from_le_bytes(std.get(at..at.checked_add(2)?)?.try_into().ok()?));
-        let data = std.get(at + 2..(at + 2).checked_add(cb_upx)?)?;
-        if index == chpx_index {
-            return extract_chp_props(data).ftc_other;
+    let read = || -> Option<&[u8]> {
+        let cch = usize::from(u16::from_le_bytes(
+            std.get(cb_std_base..cb_std_base.checked_add(2)?)?
+                .try_into()
+                .ok()?,
+        ));
+        let mut at = cb_std_base.checked_add(2 + 2 * cch + 2)?;
+        for index in 0..=chpx_index {
+            at += at % 2;
+            let cb_upx =
+                usize::from(u16::from_le_bytes(std.get(at..at.checked_add(2)?)?.try_into().ok()?));
+            let data = std.get(at + 2..(at + 2).checked_add(cb_upx)?)?;
+            if index == chpx_index {
+                return Some(data);
+            }
+            at += 2 + cb_upx;
         }
-        at += 2 + cb_upx;
+        None
+    };
+    read().map(Some).ok_or(())
+}
+
+/// The font a style's own `UpxChpx` ([`style_own_chpx`]) gives characters
+/// outside U+0020..U+007F; `None` when it gives none or cannot be read.
+fn style_own_ftc_other(std: &[u8], cb_std_base: usize) -> Option<u16> {
+    style_own_chpx(std, cb_std_base)
+        .ok()
+        .flatten()
+        .and_then(|grpprl| extract_chp_props(grpprl).ftc_other)
+}
+
+/// The strikethrough, double strikethrough and hidden text that style
+/// `istd` gives text, starting from `start`: the values in force before it
+/// applies (the defaults, all off, for a paragraph style; the paragraph
+/// style's values, for a character style, as `sprmCIstd` says, [MS-DOC]
+/// §2.6.1). The `istdBase` chain applies from its root down, each style's
+/// own operands over the values its base gives ([MS-DOC] §2.4.6.5).
+///
+/// `None` when the values are not known: the chain names a style outside
+/// the sheet, one whose character properties could not be read
+/// ([`StyleDef::own_toggles_unread`]), or runs past [`MAX_STYLE_CHAIN`]
+/// styles (a cycle, or a chain too deep to be real).
+pub fn style_toggle_values(
+    styles: &[StyleDef],
+    istd: u16,
+    start: ToggleValues,
+) -> Option<ToggleValues> {
+    let mut chain = Vec::new();
+    let mut current = Some(istd);
+    while let Some(i) = current {
+        if chain.len() == MAX_STYLE_CHAIN {
+            return None;
+        }
+        let style = styles.get(usize::from(i))?;
+        if style.own_toggles_unread {
+            return None;
+        }
+        chain.push(style.own_toggles);
+        current = style.base;
     }
-    None
+    Some(
+        chain
+            .iter()
+            .rev()
+            .fold(start, |values, own| own.over(values)),
+    )
 }
 
 /// The font-table index that `istd`'s character properties give characters
@@ -1488,5 +1561,149 @@ mod tests {
         let mut wide = std;
         wide[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
         assert_eq!(style_own_ftc_other(&wide, 10), None);
+    }
+
+    /// A style of kind `stk` based on `base`, whose `UpxChpx` is `chpx` (a
+    /// paragraph style gets an empty `UpxPapx` before it).
+    fn style_std(stk: u16, base: Option<u16>, chpx: &[u8]) -> Vec<u8> {
+        let mut std = vec![0u8; 10];
+        let base = base.unwrap_or(0x0FFF);
+        std[2..4].copy_from_slice(&(stk | (base << 4)).to_le_bytes());
+        let cupx: u16 = if stk == STK_PARAGRAPH { 2 } else { 1 };
+        std[4..6].copy_from_slice(&cupx.to_le_bytes());
+        std.extend_from_slice(&1u16.to_le_bytes()); // cch
+        std.extend_from_slice(&u16::from(b'X').to_le_bytes());
+        std.extend_from_slice(&0u16.to_le_bytes()); // chTerm
+        if stk == STK_PARAGRAPH {
+            std.extend_from_slice(&2u16.to_le_bytes()); // cbUpx
+            std.extend_from_slice(&[0, 0]); // UpxPapx: istd only
+        }
+        std.extend_from_slice(&(chpx.len() as u16).to_le_bytes());
+        std.extend_from_slice(chpx);
+        std
+    }
+
+    const STRIKE_ON: [u8; 3] = [0x37, 0x08, 0x01];
+    const STRIKE_FLIP: [u8; 3] = [0x37, 0x08, 0x81];
+    const STRIKE_OFF: [u8; 3] = [0x37, 0x08, 0x00];
+    const OFF: ToggleValues = ToggleValues {
+        strike: false,
+        dstrike: false,
+        vanish: false,
+    };
+    const STRUCK: ToggleValues = ToggleValues {
+        strike: true,
+        dstrike: false,
+        vanish: false,
+    };
+
+    fn sheet_of(stds: &[Vec<u8>]) -> Vec<StyleDef> {
+        parse_stsh(&stsh_of(&stds.iter().map(|s| frame_std(s)).collect::<Vec<_>>())).styles
+    }
+
+    /// A style's own strikethrough is read from its `UpxChpx`, for a
+    /// paragraph style (its second `UPX`) and a character style (its only
+    /// one); a table or numbering style's character properties are not
+    /// read, and a `UpxChpx` that runs past the style is not either.
+    #[test]
+    fn test_a_styles_own_toggles_are_read_from_its_upx_chpx() {
+        let styles = sheet_of(&[
+            style_std(STK_PARAGRAPH, None, &[]),
+            style_std(STK_PARAGRAPH, Some(0), &STRIKE_ON),
+            style_std(STK_CHARACTER, None, &STRIKE_FLIP),
+            style_std(STK_TABLE, None, &[]),
+        ]);
+        assert_eq!(styles[0].own_toggles, StyleToggles::default());
+        assert_eq!(styles[1].own_toggles.strike(), crate::doc::sprm::Toggle::On);
+        assert_eq!(styles[2].own_toggles.strike(), crate::doc::sprm::Toggle::Flip);
+        assert!(!styles[1].own_toggles_unread && !styles[2].own_toggles_unread);
+        assert!(styles[3].own_toggles_unread, "table style");
+        let mut cut = style_std(STK_CHARACTER, None, &STRIKE_ON);
+        let at = cut.len() - STRIKE_ON.len() - 2;
+        cut[at..at + 2].copy_from_slice(&0x00F0u16.to_le_bytes());
+        assert_eq!(style_own_chpx(&cut, 10), Err(()));
+    }
+
+    /// The `istdBase` chain applies from its root down: a grandparent's
+    /// strikethrough reaches a style two levels below; a child that turns
+    /// it off ends it; a child's `0x81` negates its parent's value.
+    #[test]
+    fn test_style_toggle_values_follow_the_base_chain_from_its_root() {
+        let styles = sheet_of(&[
+            style_std(STK_PARAGRAPH, None, &[]),
+            style_std(STK_PARAGRAPH, Some(0), &STRIKE_ON), // 1: struck
+            style_std(STK_PARAGRAPH, Some(1), &[]),        // 2: child of 1
+            style_std(STK_PARAGRAPH, Some(2), &[]),        // 3: grandchild of 1
+            style_std(STK_PARAGRAPH, Some(1), &STRIKE_OFF), // 4: turns it off
+            style_std(STK_PARAGRAPH, Some(1), &STRIKE_FLIP), // 5: negates it
+            style_std(STK_PARAGRAPH, Some(0), &STRIKE_FLIP), // 6: negates off
+        ]);
+        let v = |istd| style_toggle_values(&styles, istd, OFF);
+        assert_eq!(v(0), Some(OFF));
+        assert_eq!(v(1), Some(STRUCK));
+        assert_eq!(v(3), Some(STRUCK), "two levels below");
+        assert_eq!(v(4), Some(OFF));
+        assert_eq!(v(5), Some(OFF));
+        assert_eq!(v(6), Some(STRUCK));
+    }
+
+    /// A character style applies over its paragraph style's values: its own
+    /// `0x81` negates a struck paragraph style's (Word's `.doc` of a
+    /// paragraph and a character style both struck shows no line), its
+    /// `0x01` sets it on, and one that says nothing keeps it.
+    #[test]
+    fn test_a_character_style_applies_over_the_paragraph_styles_values() {
+        let styles = sheet_of(&[
+            style_std(STK_PARAGRAPH, None, &[]),
+            style_std(STK_CHARACTER, None, &STRIKE_FLIP),
+            style_std(STK_CHARACTER, None, &STRIKE_ON),
+            style_std(STK_CHARACTER, None, &[]),
+            style_std(STK_CHARACTER, Some(1), &[]), // based on 1
+        ]);
+        let over = |istd, start| style_toggle_values(&styles, istd, start);
+        assert_eq!(over(1, STRUCK), Some(OFF));
+        assert_eq!(over(1, OFF), Some(STRUCK));
+        assert_eq!(over(2, STRUCK), Some(STRUCK));
+        assert_eq!(over(3, STRUCK), Some(STRUCK));
+        assert_eq!(over(4, STRUCK), Some(OFF), "through its base");
+    }
+
+    /// A cyclic chain, one longer than `MAX_STYLE_CHAIN`, one naming a style
+    /// outside the sheet and one through a style not read give no values:
+    /// they are not known, not "off".
+    #[test]
+    fn test_style_toggle_values_are_unknown_past_the_bound_or_outside_the_sheet() {
+        let mut cyclic = sheet_of(&[style_std(STK_PARAGRAPH, None, &STRIKE_ON)]);
+        cyclic.push(StyleDef {
+            base: Some(2),
+            ..StyleDef::default()
+        });
+        cyclic.push(StyleDef {
+            base: Some(1),
+            ..StyleDef::default()
+        });
+        assert_eq!(style_toggle_values(&cyclic, 1, OFF), None);
+        // MAX_STYLE_CHAIN styles in a row are followed; one more is not.
+        let chain = |n: usize| -> Vec<StyleDef> {
+            (0..n)
+                .map(|i| StyleDef {
+                    base: i.checked_sub(1).map(|b| b as u16),
+                    own_toggles: if i == 0 {
+                        StyleToggles::of(&STRIKE_ON)
+                    } else {
+                        StyleToggles::default()
+                    },
+                    ..StyleDef::default()
+                })
+                .collect()
+        };
+        let long = chain(MAX_STYLE_CHAIN);
+        assert_eq!(style_toggle_values(&long, (MAX_STYLE_CHAIN - 1) as u16, OFF), Some(STRUCK));
+        let longer = chain(MAX_STYLE_CHAIN + 1);
+        assert_eq!(style_toggle_values(&longer, MAX_STYLE_CHAIN as u16, OFF), None);
+        assert_eq!(style_toggle_values(&long, 999, OFF), None, "outside the sheet");
+        let mut unread = chain(2);
+        unread[0].own_toggles_unread = true;
+        assert_eq!(style_toggle_values(&unread, 1, OFF), None, "a base not read");
     }
 }

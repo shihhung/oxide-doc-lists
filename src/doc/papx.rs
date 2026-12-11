@@ -19,7 +19,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::chpx::{FkpRun, resolve_chp_cp_runs, resolve_chp_segments};
+use super::chpx::resolve_chp_segments;
+#[cfg(test)]
+use super::chpx::{FkpRun, resolve_chp_cp_runs};
 use super::fonts::SymbolRuns;
 use super::piece_table::{
     HyperlinkSpan, Piece, decode_cp_range_symbols, sanitize_text_with_hyperlinks_and_chp,
@@ -123,6 +125,18 @@ pub struct UnreadFkpPages {
     /// it to the piece table would take too long (the document's
     /// warnings say so too). Nothing of this kind of formatting is used.
     pub set_aside: bool,
+    /// The index was not walked: the file is Word 6.0/95 or Word 1.x/2.0,
+    /// whose character formatting this reader does not read, or the header
+    /// gives the index a size and places it at offset 0, which this reader
+    /// does not read. Nothing of this kind of formatting was read.
+    pub not_read: bool,
+    /// Character formatting only: the value of some character's
+    /// strikethrough or hidden text depends on styles whose values are not
+    /// known (see `chpx::apply_styles`): a style chain that is cyclic or
+    /// longer than the bound, a style the style sheet does not hold or one
+    /// whose character properties were not read. Such a character reads as
+    /// if its styles set none of them.
+    pub styles_unresolved: bool,
 }
 
 impl UnreadFkpPages {
@@ -147,7 +161,11 @@ pub(crate) fn walk_fkp_index(
 ) -> UnreadFkpPages {
     let mut unread = UnreadFkpPages::default();
     let start = fc as usize;
-    if lcb < 4 || start + 4 > table_stream.len() {
+    if lcb < 4
+        || start
+            .checked_add(4)
+            .is_none_or(|first| first > table_stream.len())
+    {
         unread.index_damaged = true;
         return unread;
     }
@@ -158,6 +176,8 @@ pub(crate) fn walk_fkp_index(
     let end = declared_end.min(table_stream.len());
     let plc = &table_stream[start..end];
 
+    // `n` is at most a quarter of the index's length, so `(n + 1) * 4` and
+    // `fc_arr + n * 4` stay below twice it: no overflow.
     let n = (plc.len().saturating_sub(4)) / 8;
     let fc_arr = (n + 1) * 4; // size of the FC array
     if n == 0 || fc_arr + n * 4 > plc.len() {
@@ -186,6 +206,7 @@ pub(crate) fn walk_fkp_index(
         if !visited.insert(pn) {
             continue; // same page named again — parsed once already
         }
+        // A page number is 22 bits, so `pn * 512 + 512` is below 2^31.
         let parsed = word_doc
             .get(pn * 512..pn * 512 + 512)
             .is_some_and(&mut parse_page);
@@ -627,7 +648,7 @@ pub fn build_paragraphs_symbols(
     fkp: &[FkpParagraph],
     text_len: u32,
     lid: u16,
-    chp_runs: &[FkpRun],
+    sorted_chp_runs: &[(u32, u32, ChpProps)],
     section_ends: &[u32],
     styles: &[StyleDef],
     symbols: &SymbolRuns,
@@ -651,12 +672,12 @@ pub fn build_paragraphs_symbols(
         .collect();
     pap.sort_by_key(|&(a, b, _)| (a, b));
 
-    // FC→CP-convert and decode every CHPX run exactly once for the whole
-    // document — `resolve_chp_segments` is called once per interval
+    // `sorted_chp_runs` are every CHPX run FC→CP-converted and decoded
+    // exactly once for the whole document (`resolve_chp_cp_runs`, then
+    // `apply_styles`) — `resolve_chp_segments` is called once per interval
     // below, and both the piece walk and `extract_chp_props` are real work;
-    // doing either of them per paragraph instead of once here turned a
-    // real corpus sweep into a multi-minute hang.
-    let sorted_chp_runs = resolve_chp_cp_runs(chp_runs, pieces);
+    // doing either of them per paragraph instead of once turned a real
+    // corpus sweep into a multi-minute hang.
 
     let mut out = Vec::with_capacity(pap.len());
     let mut buf: Vec<char> = Vec::new();
@@ -685,7 +706,7 @@ pub fn build_paragraphs_symbols(
                 continue;
             }
             cursor = seg_b;
-            let segments = resolve_chp_segments(&sorted_chp_runs, seg_a, seg_b);
+            let segments = resolve_chp_segments(sorted_chp_runs, seg_a, seg_b);
             for (seg_start, seg_end, props) in &segments {
                 let chunk =
                     decode_cp_range_symbols(word_doc, pieces, *seg_start, *seg_end, lid, symbols);
@@ -755,7 +776,7 @@ pub fn build_paragraphs(
         fkp,
         text_len,
         lid,
-        chp_runs,
+        &resolve_chp_cp_runs(chp_runs, pieces),
         section_ends,
         styles,
         &SymbolRuns::none(),

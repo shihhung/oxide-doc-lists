@@ -531,6 +531,9 @@ pub struct Style<'a> {
     /// The `sprmCRgFtc2` operand in the style's own `UpxChpx`: the font-table
     /// index of the font the style gives characters outside U+0020..U+007F.
     pub ftc: Option<u16>,
+    /// More character `Prl`s in the style's own `UpxChpx`, after the
+    /// `sprmCRgFtc2` when it has one.
+    pub chpx: &'a [u8],
 }
 
 #[allow(dead_code)]
@@ -544,6 +547,7 @@ impl<'a> Style<'a> {
             outline: None,
             kind: 1,
             ftc: None,
+            chpx: &[],
         }
     }
     /// A user-defined style based on `base`.
@@ -555,12 +559,18 @@ impl<'a> Style<'a> {
             outline: None,
             kind: 1,
             ftc: None,
+            chpx: &[],
         }
     }
     /// The same style, giving characters outside U+0020..U+007F the font at
     /// index `ftc` of the font table.
     pub fn font(mut self, ftc: u16) -> Self {
         self.ftc = Some(ftc);
+        self
+    }
+    /// The same style, its own `UpxChpx` holding `prls` too.
+    pub fn chpx(mut self, prls: &'a [u8]) -> Self {
+        self.chpx = prls;
         self
     }
     /// The same style with a different style kind (`stk`).
@@ -589,8 +599,8 @@ fn lpstd(style: &Style) -> Vec<u8> {
     // A paragraph style holds a `UpxPapx` and then a `UpxChpx`; a character
     // style holds a `UpxChpx` only. Each is present when it has something to say
     // (a paragraph style's `UpxPapx` is then empty but for its `istd`).
-    let has_papx = style.kind == 1 && (style.outline.is_some() || style.ftc.is_some());
-    let has_chpx = matches!(style.kind, 1 | 2) && style.ftc.is_some();
+    let has_chpx = matches!(style.kind, 1 | 2) && (style.ftc.is_some() || !style.chpx.is_empty());
+    let has_papx = style.kind == 1 && (style.outline.is_some() || has_chpx);
     let cupx = u16::from(has_papx) + u16::from(has_chpx);
     std[4..6].copy_from_slice(&cupx.to_le_bytes());
     let units: Vec<u16> = style.name.encode_utf16().collect();
@@ -611,13 +621,18 @@ fn lpstd(style: &Style) -> Vec<u8> {
         std.extend_from_slice(&0u16.to_le_bytes()); // UpxPapx.istd
         std.extend_from_slice(&grpprl);
     }
-    if let (true, Some(ftc)) = (has_chpx, style.ftc) {
+    if has_chpx {
         if std.len() % 2 == 1 {
             std.push(0);
         }
-        let ftc = ftc.to_le_bytes();
-        std.extend_from_slice(&4u16.to_le_bytes()); // cbUpx
-        std.extend_from_slice(&[0x51, 0x4A, ftc[0], ftc[1]]); // sprmCRgFtc2
+        let mut grpprl = Vec::new();
+        if let Some(ftc) = style.ftc {
+            let ftc = ftc.to_le_bytes();
+            grpprl.extend_from_slice(&[0x51, 0x4A, ftc[0], ftc[1]]); // sprmCRgFtc2
+        }
+        grpprl.extend_from_slice(style.chpx);
+        std.extend_from_slice(&(grpprl.len() as u16).to_le_bytes()); // cbUpx
+        std.extend_from_slice(&grpprl);
     }
     let mut out = (std.len() as u16).to_le_bytes().to_vec();
     out.extend_from_slice(&std);
@@ -670,6 +685,7 @@ pub fn heading_style_sheet() -> Vec<u8> {
             outline: None,
             kind: 1,
             ftc: None,
+            chpx: &[],
         });
     }
     let mut d = style_sheet(&styles);

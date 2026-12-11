@@ -20,9 +20,12 @@
 //!
 //! The `grpprl` is decoded by [`super::sprm::extract_chp_props`].
 
+use std::collections::HashMap;
+
 use super::papx::{UnreadFkpPages, walk_fkp_index};
 use super::piece_table::Piece;
-use super::sprm::{ChpProps, extract_chp_props};
+use super::sprm::{ChpProps, ToggleValues, extract_chp_props};
+use super::styles::{StyleDef, style_toggle_values};
 
 /// A character-run descriptor recovered from a CHPX FKP page.
 #[derive(Debug, Clone)]
@@ -141,10 +144,19 @@ pub fn resolve_excluded_cp_ranges_from_runs(
 ) -> Vec<(u32, u32)> {
     // Through `resolve_chp_cp_runs`, so a piece modifier that deletes or
     // hides a piece's text counts as well as the run's own CHPX.
-    let mut deleted: Vec<(u32, u32)> = resolve_chp_cp_runs(runs, pieces)
-        .into_iter()
+    resolve_excluded_cp_ranges(&resolve_chp_cp_runs(runs, pieces), text_len)
+}
+
+/// As [`resolve_excluded_cp_ranges_from_runs`], from runs already resolved
+/// ([`resolve_chp_cp_runs`], and [`apply_styles`] where the styles are read).
+pub fn resolve_excluded_cp_ranges(
+    cp_runs: &[(u32, u32, ChpProps)],
+    text_len: u32,
+) -> Vec<(u32, u32)> {
+    let mut deleted: Vec<(u32, u32)> = cp_runs
+        .iter()
         .filter(|(_, _, props)| props.is_excluded())
-        .map(|(a, b, _)| (a.min(text_len), b.min(text_len)))
+        .map(|&(a, b, _)| (a.min(text_len), b.min(text_len)))
         .filter(|(a, b)| b > a)
         .collect();
 
@@ -245,6 +257,182 @@ pub fn resolve_chp_cp_runs(runs: &[FkpRun], pieces: &[Piece]) -> Vec<(u32, u32, 
         .collect();
     out.sort_unstable_by_key(|&(s, _, _)| s);
     apply_piece_prms(out, pieces)
+}
+
+/// Apply the styles to the strikethrough and hidden text of `cp_runs`
+/// ([`resolve_chp_cp_runs`]): each run's own ToggleOperands
+/// ([`ChpProps::toggles`]) over the values its styles give
+/// ([`ChpProps::resolve_toggles`]), as [MS-DOC] §2.4.6.6 orders them: the
+/// paragraph style, then the character style its `sprmCIstd` names, then
+/// the run's own operands. Table styles are not applied.
+///
+/// `paragraphs` are the paragraphs' character positions and styles
+/// (`(start, end, istd)`, [`super::papx::paragraph_style_ranges`]); text in
+/// none takes style 0, as a paragraph with no PAPX does. A run is split
+/// where its paragraphs' styles part it, and text in a paragraph that no run
+/// covers gets its style's values when they are not all off (where they are,
+/// [`resolve_chp_segments`] gives such text the defaults all the same).
+///
+/// `styles` is the style sheet; `None` for a file that has none (its header
+/// gives it no size), whose styles set nothing.
+///
+/// Runs that overlap one another (a malformed file) are cut to what the runs before them do not
+/// cover, as [`resolve_chp_segments`] cuts them.
+///
+/// Returns the runs, sorted, and whether the value of any character depends
+/// on styles whose values are not known ([`style_toggle_values`] is `None`:
+/// a chain past its bound or cyclic, a style outside the sheet or one not
+/// read); such a character keeps the value read against styles that set
+/// nothing.
+pub fn apply_styles(
+    cp_runs: Vec<(u32, u32, ChpProps)>,
+    paragraphs: &[(u32, u32, u16)],
+    styles: Option<&[StyleDef]>,
+) -> (Vec<(u32, u32, ChpProps)>, bool) {
+    // The paragraphs sorted, each starting where the one before it ends at
+    // the earliest, so that they do not overlap.
+    let mut sorted: Vec<(u32, u32, u16)> = paragraphs.to_vec();
+    sorted.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut ranges: Vec<(u32, u32, u16)> = Vec::with_capacity(sorted.len());
+    let mut reached = 0u32;
+    for (start, end, istd) in sorted {
+        let start = start.max(reached);
+        if end > start {
+            ranges.push((start, end, istd));
+            reached = end;
+        }
+    }
+    let mut resolver = Resolver {
+        styles,
+        paragraph: HashMap::new(),
+        character: HashMap::new(),
+        unresolved: false,
+    };
+    let mut out = Vec::with_capacity(cp_runs.len());
+    // Character positions up to here have their runs.
+    let mut covered = 0u32;
+    for (start, end, props) in cp_runs {
+        if start > covered {
+            resolver.gap(&ranges, covered, start, &mut out);
+        }
+        // Runs that overlap (a malformed file) are cut to what the runs before them do not
+        // cover, as `resolve_chp_segments` cuts them: each character is in one run, so the runs
+        // parted by the paragraphs are at most the runs plus the paragraphs.
+        let start = start.max(covered);
+        if end <= start {
+            continue;
+        }
+        covered = end;
+        for (a, b, istd) in parted(&ranges, start, end) {
+            let mut props = props.clone();
+            resolver.resolve(&mut props, istd);
+            out.push((a, b, props));
+        }
+    }
+    if let Some(&(_, last, _)) = ranges.last() {
+        if last > covered {
+            resolver.gap(&ranges, covered, last, &mut out);
+        }
+    }
+    out.sort_unstable_by_key(|&(s, _, _)| s);
+    (out, resolver.unresolved)
+}
+
+/// `[start, end)` parted by the paragraphs it overlaps in `ranges` (sorted,
+/// not overlapping), each piece with its paragraph's style, 0 outside them.
+fn parted(ranges: &[(u32, u32, u16)], start: u32, end: u32) -> Vec<(u32, u32, u16)> {
+    let mut pieces = Vec::new();
+    let mut cursor = start;
+    let mut k = ranges.partition_point(|&(_, e, _)| e <= start);
+    while cursor < end {
+        match ranges.get(k) {
+            Some(&(s, e, istd)) if s <= cursor => {
+                let to = e.min(end);
+                pieces.push((cursor, to, istd));
+                cursor = to;
+                k += 1;
+            },
+            Some(&(s, _, _)) => {
+                let to = s.min(end);
+                pieces.push((cursor, to, 0));
+                cursor = to;
+            },
+            None => {
+                pieces.push((cursor, end, 0));
+                cursor = end;
+            },
+        }
+    }
+    pieces
+}
+
+/// The styles' values for runs, each style chain followed once.
+struct Resolver<'a> {
+    styles: Option<&'a [StyleDef]>,
+    paragraph: HashMap<u16, Option<ToggleValues>>,
+    character: HashMap<(u16, u16), Option<ToggleValues>>,
+    unresolved: bool,
+}
+
+impl Resolver<'_> {
+    /// The values paragraph style `istd` and character style `istd_char`
+    /// give text.
+    fn values(&mut self, istd: u16, istd_char: Option<u16>) -> Option<ToggleValues> {
+        let Some(styles) = self.styles else {
+            return Some(ToggleValues::default());
+        };
+        let paragraph = *self
+            .paragraph
+            .entry(istd)
+            .or_insert_with(|| style_toggle_values(styles, istd, ToggleValues::default()));
+        match istd_char {
+            None => paragraph,
+            Some(c) => *self
+                .character
+                .entry((istd, c))
+                .or_insert_with(|| style_toggle_values(styles, c, paragraph?)),
+        }
+    }
+
+    /// Set a run's values in a paragraph of style `istd`.
+    fn resolve(&mut self, props: &mut ChpProps, istd: u16) {
+        match self.values(istd, props.istd_char) {
+            Some(values) => props.resolve_toggles(values),
+            None => {
+                let t = props.toggles;
+                let strike = match (t.strike().alone(), t.dstrike().alone()) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+                if strike.is_none() || t.vanish().alone().is_none() {
+                    self.unresolved = true;
+                }
+            },
+        }
+    }
+
+    /// Text in `[start, end)` that no run covers: in each paragraph whose
+    /// style's values are not all off, a run with those values.
+    fn gap(
+        &mut self,
+        ranges: &[(u32, u32, u16)],
+        start: u32,
+        end: u32,
+        out: &mut Vec<(u32, u32, ChpProps)>,
+    ) {
+        for (a, b, istd) in parted(ranges, start, end) {
+            match self.values(istd, None) {
+                Some(values) if values == ToggleValues::default() => {},
+                Some(values) => {
+                    let mut props = ChpProps::default();
+                    props.resolve_toggles(values);
+                    out.push((a, b, props));
+                },
+                None => self.unresolved = true,
+            }
+        }
+    }
 }
 
 /// Layer each piece's own property modifier (`Pcd.prm`, resolved into
@@ -461,6 +649,58 @@ mod tests {
     /// exist — `FkpRun` only carries raw bytes). `sprmCFBold(0x0835) = 1`.
     fn bold_grpprl() -> Vec<u8> {
         vec![0x35, 0x08, 0x01]
+    }
+
+    /// A style with `own` toggles, based on `base`.
+    fn toggle_style(base: Option<u16>, own: &[u8]) -> StyleDef {
+        StyleDef {
+            base,
+            own_toggles: super::super::sprm::StyleToggles::of(own),
+            ..StyleDef::default()
+        }
+    }
+
+    /// One run across two paragraphs is split where their styles part it,
+    /// each piece read with its own paragraph's style; text no run covers
+    /// in a struck paragraph gets a struck run; a style outside the sheet
+    /// is reported, and with no sheet nothing is.
+    #[test]
+    fn test_apply_styles_splits_runs_by_paragraph_style() {
+        let styles = [
+            toggle_style(None, &[]),
+            toggle_style(Some(0), &[0x37, 0x08, 0x01]),
+        ];
+        let flip = extract_chp_props(&[0x37, 0x08, 0x81]);
+        // Paragraph [0, 4) Normal, [4, 10) struck; the run covers [2, 6).
+        let paragraphs = [(4, 10, 1), (0, 4, 0)];
+        let (runs, unresolved) =
+            apply_styles(vec![(2, 6, flip.clone())], &paragraphs, Some(&styles));
+        assert!(!unresolved);
+        let got: Vec<(u32, u32, bool)> = runs.iter().map(|(a, b, p)| (*a, *b, p.strike)).collect();
+        // [2, 4) negates Normal: struck; [4, 6) negates struck: not; the gap
+        // [6, 10) takes the struck style; Normal's gap [0, 2) is left out.
+        assert_eq!(got, [(2, 4, true), (4, 6, false), (6, 10, true)]);
+
+        let (_, unresolved) = apply_styles(vec![(0, 4, flip.clone())], &[(0, 4, 7)], Some(&styles));
+        assert!(unresolved, "a style outside the sheet");
+        // A run whose own operand decides the value does not depend on it.
+        let on = extract_chp_props(&[0x37, 0x08, 0x01, 0x3C, 0x08, 0x00]);
+        let (_, unresolved) = apply_styles(vec![(0, 4, on)], &[(0, 4, 7)], Some(&styles));
+        assert!(!unresolved);
+        let (runs, unresolved) = apply_styles(vec![(0, 4, flip)], &[(0, 4, 7)], None);
+        assert!(!unresolved && runs[0].2.strike, "no sheet: styles set nothing");
+    }
+
+    /// Runs that overlap are cut to what the runs before them do not cover, so a run over many
+    /// paragraphs is parted once however many runs repeat it.
+    #[test]
+    fn test_apply_styles_cuts_overlapping_runs() {
+        let styles = [toggle_style(None, &[])];
+        let paragraphs: Vec<(u32, u32, u16)> = (0..100).map(|i| (i, i + 1, 0)).collect();
+        let runs: Vec<_> = (0..100).map(|_| (0, 100, ChpProps::default())).collect();
+        let (out, _) = apply_styles(runs, &paragraphs, Some(&styles));
+        assert_eq!(out.len(), 100);
+        assert!(out.windows(2).all(|w| w[0].1 <= w[1].0));
     }
 
     #[test]

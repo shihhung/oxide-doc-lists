@@ -896,6 +896,143 @@ fn toggle(operand: u8, current: bool) -> bool {
     }
 }
 
+/// What a sequence of ToggleOperands does to the value in force: the value
+/// a style gives, for a run's own operands, or the value of the style it is
+/// based on, for a style's. `0x00` sets it off, `0x01` on, `0x80` keeps it,
+/// `0x81` negates it; any other value is read as on, as [`toggle`] reads it.
+/// For one operand that is [MS-DOC] ToggleOperand; operands that follow
+/// one another apply in turn, as [`toggle`] applies them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Toggle {
+    /// No operand, or operands that leave the value as it is.
+    #[default]
+    Keep = 0,
+    Flip = 1,
+    Off = 2,
+    On = 3,
+}
+
+impl Toggle {
+    /// This, followed by `operand`.
+    fn then(self, operand: u8) -> Self {
+        match operand {
+            0x00 => Self::Off,
+            0x80 => self,
+            0x81 => match self {
+                Self::Keep => Self::Flip,
+                Self::Flip => Self::Keep,
+                Self::Off => Self::On,
+                Self::On => Self::Off,
+            },
+            _ => Self::On,
+        }
+    }
+
+    /// The value, given the value in force.
+    pub fn over(self, value: bool) -> bool {
+        match self {
+            Self::Keep => value,
+            Self::Flip => !value,
+            Self::Off => false,
+            Self::On => true,
+        }
+    }
+
+    /// The value, given a value in force that is not known: `None` when it
+    /// depends on it.
+    pub fn alone(self) -> Option<bool> {
+        match self {
+            Self::Keep | Self::Flip => None,
+            Self::Off => Some(false),
+            Self::On => Some(true),
+        }
+    }
+}
+
+/// Strikethrough, double strikethrough and hidden text: the three Boolean
+/// character properties read with the styles their ToggleOperands refer to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToggleValues {
+    pub strike: bool,
+    pub dstrike: bool,
+    pub vanish: bool,
+}
+
+/// What a `grpprl`'s `sprmCFStrike` (0x0837), `sprmCFDStrike` (0x2A53) and
+/// `sprmCFVanish` (0x083C) do to the values in force ([`Toggle`]). A
+/// `sprmCIstd` (0x4A30) resets them: it sets the text's properties back to
+/// its styles' before the character style is applied ([MS-DOC] §2.6.1).
+///
+/// Two bits each in one byte: [`ChpProps`] is kept once per run, and three
+/// `Toggle` bytes would grow it past its bound (`type_sizes`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StyleToggles(u8);
+
+impl StyleToggles {
+    const STRIKE: u8 = 0;
+    const DSTRIKE: u8 = 2;
+    const VANISH: u8 = 4;
+
+    fn get(self, at: u8) -> Toggle {
+        match (self.0 >> at) & 0b11 {
+            0 => Toggle::Keep,
+            1 => Toggle::Flip,
+            2 => Toggle::Off,
+            _ => Toggle::On,
+        }
+    }
+
+    fn set(&mut self, at: u8, toggle: Toggle) {
+        self.0 = (self.0 & !(0b11 << at)) | ((toggle as u8) << at);
+    }
+
+    pub fn strike(self) -> Toggle {
+        self.get(Self::STRIKE)
+    }
+
+    pub fn dstrike(self) -> Toggle {
+        self.get(Self::DSTRIKE)
+    }
+
+    pub fn vanish(self) -> Toggle {
+        self.get(Self::VANISH)
+    }
+
+    /// The three values, given those in force.
+    pub fn over(self, values: ToggleValues) -> ToggleValues {
+        ToggleValues {
+            strike: self.strike().over(values.strike),
+            dstrike: self.dstrike().over(values.dstrike),
+            vanish: self.vanish().over(values.vanish),
+        }
+    }
+
+    /// The toggles of a `grpprl`, the last `sprmCIstd` on.
+    pub fn of(grpprl: &[u8]) -> Self {
+        let mut toggles = Self::default();
+        for sprm in parse_grpprl(grpprl) {
+            toggles.apply(sprm.opcode, &sprm.operand);
+        }
+        toggles
+    }
+
+    fn apply(&mut self, opcode: u16, operand: &[u8]) {
+        let Some(&b) = operand.first() else { return };
+        let at = match opcode {
+            0x0837 => Self::STRIKE,
+            0x2A53 => Self::DSTRIKE,
+            0x083C => Self::VANISH,
+            0x4A30 if operand.len() >= 2 => {
+                *self = Self::default();
+                return;
+            },
+            _ => return,
+        };
+        self.set(at, self.get(at).then(b));
+    }
+}
+
 /// Character-property flags distilled from a CHP grpprl (`sgc` == 2).
 ///
 /// Revision-mark flags and
@@ -937,12 +1074,18 @@ pub struct ChpProps {
     /// the run. `None` when the run applies none.
     pub istd_char: Option<u16>,
     /// `sprmCFStrike` (0x0837) / `sprmCFDStrike` (0x2A53): single or
-    /// double strikethrough.
+    /// double strikethrough. Decoding a `grpprl` alone sets it against
+    /// styles that strike nothing; [`ChpProps::resolve_toggles`] sets it
+    /// against the text's styles.
     pub strike: bool,
     /// `sprmCFVanish` (0x083C): hidden text. Word does not display it, so
     /// it is excluded from extracted text the way the DOCX reader excludes
-    /// `w:vanish` runs.
+    /// `w:vanish` runs. Set as [`Self::strike`] is.
     pub vanish: bool,
+    /// What the run's own `sprmCFStrike`, `sprmCFDStrike` and
+    /// `sprmCFVanish` do to the value its styles give, kept so that value
+    /// can be applied once the styles are known.
+    pub toggles: StyleToggles,
     /// `sprmCFCaps` (0x083B): displayed in capitals.
     pub all_caps: bool,
     /// `sprmCFSmallCaps` (0x083A): displayed in small capitals.
@@ -980,8 +1123,17 @@ impl ChpProps {
         Self {
             ftc_other: None,
             istd_char: None,
+            toggles: StyleToggles::default(),
             ..self.clone()
         }
+    }
+
+    /// Set [`Self::strike`] and [`Self::vanish`] from the values the text's
+    /// styles give (`style`) and the run's own operands ([`Self::toggles`]).
+    pub fn resolve_toggles(&mut self, style: ToggleValues) {
+        let values = self.toggles.over(style);
+        self.strike = values.strike || values.dstrike;
+        self.vanish = values.vanish;
     }
 
     /// Text Word does not show in the accepted view: deleted revision
@@ -1119,6 +1271,8 @@ chp_sprm_dispatch! {
     "sprmCIstd" @ "2.6.1" => [0x4A30] (props, operand) {
         if operand.len() >= 2 {
             props.istd_char = Some(u16::from_le_bytes([operand[0], operand[1]]));
+            props.toggles.apply(0x4A30, operand);
+            props.resolve_toggles(ToggleValues::default());
         }
     }
 
@@ -1146,32 +1300,25 @@ chp_sprm_dispatch! {
 
     /// ToggleOperand (1 byte, spra 0): single strikethrough.
     "sprmCFStrike" @ "2.6.1" => [0x0837] (props, operand) {
-        if let Some(&b) = operand.first() {
-            props.strike = toggle(b, props.strike);
-        }
+        props.toggles.apply(0x0837, operand);
+        props.resolve_toggles(ToggleValues::default());
     }
 
     /// ToggleOperand (1 byte, spra 1): double strikethrough — surfaced as
     /// the IR's single strikethrough flag, as the DOCX reader does for
-    /// `w:dstrike`.
+    /// `w:dstrike`. Its operand is relative to the style's double
+    /// strikethrough, not its single one.
     "sprmCFDStrike" @ "2.6.1" => [0x2A53] (props, operand) {
-        if let Some(&b) = operand.first() {
-            props.strike = toggle(b, props.strike);
-        }
+        props.toggles.apply(0x2A53, operand);
+        props.resolve_toggles(ToggleValues::default());
     }
 
-    /// ToggleOperand (1 byte, spra 0): hidden text.
+    /// ToggleOperand (1 byte, spra 0): hidden text. Until the styles are
+    /// applied ([`ChpProps::resolve_toggles`]), `0x81` is read against a
+    /// style that is not hidden: hidden.
     "sprmCFVanish" @ "2.6.1" => [0x083C] (props, operand) {
-        if let Some(&b) = operand.first() {
-            // Hiding deletes content, so it takes certainty: `0x80`/`0x81`
-            // are relative to the style's value, which is not resolved
-            // here, and leave the value in force (see the test).
-            props.vanish = match b {
-                0x00 => false,
-                0x80 | 0x81 => props.vanish,
-                _ => true,
-            };
-        }
+        props.toggles.apply(0x083C, operand);
+        props.resolve_toggles(ToggleValues::default());
     }
 
     /// ToggleOperand (1 byte, spra 0): small capitals.
@@ -2224,18 +2371,93 @@ mod tests {
         }
     }
 
-    /// `sprmCFVanish` hides text, so a wrong *on* deletes content. Without
-    /// the style sheet the value a `0x80`/`0x81` operand is relative to is
-    /// unknown, and real documents carry `0x81` on ordinary visible form
-    /// text (which earlier releases showed and Word displays). Only an explicit
-    /// `0x01` hides; `0x80`/`0x81` leave the value in force unchanged.
+    /// `sprmCFVanish`'s `0x80` and `0x81` are relative to the style's value
+    /// ([MS-DOC] ToggleOperand), as the other toggles are: decoded alone, the
+    /// style is not hidden, so `0x81` hides and `0x80` does not; over a
+    /// hidden style ([`ChpProps::resolve_toggles`]) it is the other way round.
     #[test]
-    fn test_vanish_hides_only_on_an_explicit_operand() {
+    fn test_vanish_operands_are_relative_to_the_style() {
         assert!(extract_chp_props(&[0x3C, 0x08, 0x01]).vanish);
-        assert!(!extract_chp_props(&[0x3C, 0x08, 0x81]).vanish);
+        assert!(extract_chp_props(&[0x3C, 0x08, 0x81]).vanish);
         assert!(!extract_chp_props(&[0x3C, 0x08, 0x80]).vanish);
         assert!(extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x80]).vanish);
         assert!(!extract_chp_props(&[0x3C, 0x08, 0x01, 0x3C, 0x08, 0x00]).vanish);
+        let hidden = ToggleValues {
+            vanish: true,
+            ..Default::default()
+        };
+        let over_hidden = |grpprl: &[u8]| {
+            let mut props = extract_chp_props(grpprl);
+            props.resolve_toggles(hidden);
+            props.vanish
+        };
+        assert!(!over_hidden(&[0x3C, 0x08, 0x81]));
+        assert!(over_hidden(&[0x3C, 0x08, 0x80]));
+        assert!(over_hidden(&[]));
+        assert!(!over_hidden(&[0x3C, 0x08, 0x00]));
+    }
+
+    /// The four ToggleOperands of the three toggles read with styles, each
+    /// over a style that sets the property on and one that sets it off:
+    /// `0x00` off and `0x01` on whatever the style; `0x80` the style's value;
+    /// `0x81` its opposite. Double strikethrough is relative to the style's
+    /// double strikethrough: a style with single strikethrough does not
+    /// make a `0x81` double strikethrough off. Either strikethrough strikes.
+    #[test]
+    fn test_toggle_operands_against_a_style_on_and_off() {
+        let opcodes: [(u8, u8); 3] = [(0x37, 0x08), (0x53, 0x2A), (0x3C, 0x08)];
+        for (index, (lo, hi)) in opcodes.into_iter().enumerate() {
+            for style_on in [false, true] {
+                let style = ToggleValues {
+                    strike: index == 0 && style_on,
+                    dstrike: index == 1 && style_on,
+                    vanish: index == 2 && style_on,
+                };
+                for (operand, expected) in [
+                    (0x00, false),
+                    (0x01, true),
+                    (0x80, style_on),
+                    (0x81, !style_on),
+                ] {
+                    let mut props = extract_chp_props(&[lo, hi, operand]);
+                    props.resolve_toggles(style);
+                    let got = if index == 2 {
+                        props.vanish
+                    } else {
+                        props.strike
+                    };
+                    assert_eq!(got, expected, "{lo:02X}{hi:02X} {operand:#04x} style {style_on}");
+                }
+            }
+        }
+        // 0x81 double strikethrough over a style with single strikethrough:
+        // the double one is on, and either strikes.
+        let mut props = extract_chp_props(&[0x53, 0x2A, 0x81]);
+        props.resolve_toggles(ToggleValues {
+            strike: true,
+            ..Default::default()
+        });
+        assert!(props.strike);
+        // 0x81 single over single: off; the style's double is off too.
+        let mut props = extract_chp_props(&[0x37, 0x08, 0x81]);
+        props.resolve_toggles(ToggleValues {
+            strike: true,
+            ..Default::default()
+        });
+        assert!(!props.strike);
+    }
+
+    /// `sprmCIstd` sets the text back to its styles before the character
+    /// style applies ([MS-DOC] §2.6.1): operands before it are dropped.
+    #[test]
+    fn test_a_character_style_drops_the_toggles_before_it() {
+        let grpprl = [0x37, 0x08, 0x01, 0x30, 0x4A, 0x0B, 0x00];
+        let props = extract_chp_props(&grpprl);
+        assert_eq!(props.istd_char, Some(11));
+        assert!(!props.strike);
+        assert_eq!(props.toggles, StyleToggles::default());
+        let after = [0x30, 0x4A, 0x0B, 0x00, 0x37, 0x08, 0x81];
+        assert_eq!(extract_chp_props(&after).toggles.strike(), Toggle::Flip);
     }
 
     /// Hidden text, strikethrough, super/subscript, highlight and the

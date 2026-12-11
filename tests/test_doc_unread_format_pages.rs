@@ -116,3 +116,39 @@ fn test_doc_formatting_set_aside_for_piled_pieces_is_reported() {
     assert!(doc.paragraph_pages_unread().set_aside);
     assert_eq!(doc.character_pages_unread().pages, 0);
 }
+
+/// A Word 6.0/95 file: its reader does not read character formatting, so
+/// it says the formatting was not read rather than all read.
+#[test]
+fn test_doc_word6_character_formatting_is_reported_not_read() {
+    let doc = open(common::build_word6_doc(0xA5DC, b"Hello from Word 6.\r"));
+    assert_eq!(
+        doc.character_pages_unread(),
+        UnreadFkpPages {
+            not_read: true,
+            ..Default::default()
+        }
+    );
+}
+
+/// A header that gives the PlcBteChpx a size but places it at offset 0:
+/// the index is not read, and that is said, not reported as all read.
+#[test]
+fn test_doc_character_index_at_offset_zero_is_reported_not_read() {
+    let (mut word_doc, table) = build_doc_streams(&paras(), &Subdocs::default(), bold_runs(3));
+    word_doc[0x00FA..0x00FE].copy_from_slice(&0u32.to_le_bytes());
+    let doc = open(cfb_with_streams(&[("WordDocument", &word_doc), ("0Table", &table)]));
+    assert!(doc.character_pages_unread().not_read);
+    assert!(!doc.character_pages_unread().all_read());
+    assert!(doc.plain_text().contains("one"), "the text is still read");
+}
+
+/// An index offset at the top of the 32-bit range: no overflow, the
+/// index is reported damaged.
+#[test]
+fn test_doc_character_index_at_the_top_of_the_range_is_reported_damaged() {
+    let (mut word_doc, table) = build_doc_streams(&paras(), &Subdocs::default(), bold_runs(3));
+    word_doc[0x00FA..0x00FE].copy_from_slice(&u32::MAX.to_le_bytes());
+    let doc = open(cfb_with_streams(&[("WordDocument", &word_doc), ("0Table", &table)]));
+    assert!(doc.character_pages_unread().index_damaged);
+}

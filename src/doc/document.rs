@@ -6,7 +6,8 @@ use std::sync::Arc;
 use crate::cfb::{CfbReader, SummaryProperties};
 
 use super::chpx::{
-    FkpRun, parse_chpx_runs, resolve_chp_cp_runs, resolve_excluded_cp_ranges_from_runs,
+    FkpRun, apply_styles, parse_chpx_runs, resolve_chp_cp_runs, resolve_excluded_cp_ranges,
+    resolve_excluded_cp_ranges_from_runs,
 };
 use super::error::{DocError, Result};
 use super::fib::Fib;
@@ -382,12 +383,18 @@ impl DocDocument {
         // consumer) since both the deleted-revision-mark filter below and
         // `build_paragraphs`'s per-run character formatting
         // need it, and a CHPX FKP walk is not cheap to repeat.
-        let (mut chpx_runs, mut character_pages_unread) = if fib.fc_plcf_bte_chpx != 0
-            && fib.lcb_plcf_bte_chpx != 0
-        {
-            parse_chpx_runs(&word_doc, &table_stream, fib.fc_plcf_bte_chpx, fib.lcb_plcf_bte_chpx)
-        } else {
+        let (mut chpx_runs, mut character_pages_unread) = if fib.lcb_plcf_bte_chpx == 0 {
             (Vec::new(), UnreadFkpPages::default())
+        } else if fib.fc_plcf_bte_chpx == 0 {
+            (
+                Vec::new(),
+                UnreadFkpPages {
+                    not_read: true,
+                    ..UnreadFkpPages::default()
+                },
+            )
+        } else {
+            parse_chpx_runs(&word_doc, &table_stream, fib.fc_plcf_bte_chpx, fib.lcb_plcf_bte_chpx)
         };
         // Mapping every run to the pieces it overlaps is runs x pieces for a
         // file whose pieces are piled on the same bytes. Such a file keeps its
@@ -404,13 +411,53 @@ impl DocDocument {
             );
         }
 
+        // The paragraphs (PAPX FKP) and the style sheet, read before the
+        // text: the paragraphs' styles decide which text is struck through
+        // or hidden. The Data stream (if present) holds the pictures,
+        // decoded lazily, and the property lists of paragraphs whose PAPX is
+        // too large to fit.
+        let data_stream = cfb.open_stream("Data").unwrap_or_default();
+        let mut paragraph_pages_unread = UnreadFkpPages::default();
+        // The paragraphs, the number of `sprmPHugePapx` not expanded, and
+        // whether mapping them to the pieces would take too long.
+        let papx = if fib.lcb_plcf_bte_papx == 0 {
+            None
+        } else if fib.fc_plcf_bte_papx == 0 {
+            paragraph_pages_unread.not_read = true;
+            None
+        } else {
+            let (mut fkp, unread) = parse_papx_paragraphs(
+                &word_doc,
+                &table_stream,
+                fib.fc_plcf_bte_papx,
+                fib.lcb_plcf_bte_papx,
+            );
+            paragraph_pages_unread = unread;
+            let unresolved = resolve_huge_papx(&mut fkp, &data_stream);
+            let too_large =
+                runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end)));
+            Some((fkp, unresolved, too_large))
+        };
+        let sheet = parse_style_sheet(&table_stream, &fib);
+        let paragraph_styles = match &papx {
+            Some((fkp, _, false)) => paragraph_style_ranges(fkp, &pieces),
+            _ => Vec::new(),
+        };
+        // Every character run, its strikethrough and hidden text read with
+        // its styles ([MS-DOC] §2.4.6.6).
+        let (chp_cp_runs, styles_unresolved) = apply_styles(
+            resolve_chp_cp_runs(&chpx_runs, &pieces),
+            &paragraph_styles,
+            (fib.lcb_stshf != 0).then_some(sheet.styles.as_slice()),
+        );
+        character_pages_unread.styles_unresolved = styles_unresolved;
+
         // Deleted revision-mark text (`sprmCFRMarkDel`) and hidden text
         // (`sprmCFVanish`) are excluded from the main flat text up front,
         // at extraction time — the same "accepted view" policy the DOCX
         // reader applies to `w:del` and `w:vanish`. `build_paragraphs`
         // applies the same exclusion to the structured paragraphs.
-        let deleted_ranges =
-            resolve_excluded_cp_ranges_from_runs(&chpx_runs, &pieces, fib.text_len);
+        let deleted_ranges = resolve_excluded_cp_ranges(&chp_cp_runs, fib.text_len);
         let symbols = symbol_runs(&word_doc, &table_stream, &fib, &chpx_runs, &pieces);
         let raw_text = extract_text_range_excluding_symbols(
             &word_doc,
@@ -539,21 +586,7 @@ impl DocDocument {
         // tables or lists, so `doc_to_ir` falls back to the line heuristic.
         let mut style_warnings = crate::core::notice::Notices::new();
         let mut style_lists = Vec::new();
-        // The Data stream (if present) holds the pictures, decoded lazily, and
-        // the property lists of paragraphs whose PAPX is too large to fit.
-        let data_stream = cfb.open_stream("Data").unwrap_or_default();
-        let mut paragraph_pages_unread = UnreadFkpPages::default();
-        let paragraphs = if fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
-            let (mut fkp, unread) = parse_papx_paragraphs(
-                &word_doc,
-                &table_stream,
-                fib.fc_plcf_bte_papx,
-                fib.lcb_plcf_bte_papx,
-            );
-            paragraph_pages_unread = unread;
-            let unresolved = resolve_huge_papx(&mut fkp, &data_stream);
-            let too_large =
-                runs_work_too_large(&pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end)));
+        let paragraphs = if let Some((fkp, unresolved, too_large)) = papx {
             if too_large {
                 paragraph_pages_unread.set_aside = true;
                 work_warnings.push(
@@ -577,7 +610,6 @@ impl DocDocument {
                 // real heading level. A malformed/absent sheet yields no styles,
                 // headings fall back to the line heuristic, and the reason is
                 // reported as a warning rather than dropped.
-                let sheet = parse_style_sheet(&table_stream, &fib);
                 style_warnings.push_all(crate::options::DamageKind::Recovered, sheet.warnings);
                 let styles = sheet.styles;
                 style_lists = (0..styles.len())
@@ -589,7 +621,7 @@ impl DocDocument {
                     &fkp,
                     fib.text_len,
                     fib.lid,
-                    &chpx_runs,
+                    &chp_cp_runs,
                     &section_ends,
                     &styles,
                     &symbols,
@@ -741,7 +773,11 @@ impl DocDocument {
             comments: Vec::new(),
             ole_objects: super::ole_objects::extract_ole_objects(cfb),
             warnings,
-            character_pages_unread: UnreadFkpPages::default(),
+            // Word 6.0/95 character formatting is not read.
+            character_pages_unread: UnreadFkpPages {
+                not_read: true,
+                ..UnreadFkpPages::default()
+            },
             paragraph_pages_unread: UnreadFkpPages::default(),
         })
     }
@@ -795,7 +831,11 @@ impl DocDocument {
             comments: Vec::new(),
             ole_objects: Vec::new(),
             warnings: crate::core::notice::Notices::new(),
-            character_pages_unread: UnreadFkpPages::default(),
+            // Word 1.x/2.0 character formatting is not read.
+            character_pages_unread: UnreadFkpPages {
+                not_read: true,
+                ..UnreadFkpPages::default()
+            },
             paragraph_pages_unread: UnreadFkpPages::default(),
         })
     }
@@ -995,10 +1035,14 @@ impl DocDocument {
     /// that were not read: the text they cover reads with the default
     /// character formatting. See [`UnreadFkpPages`] for each cause.
     ///
-    /// Word 97 and later only. Word 6.0/95 and Word 1.x/2.0 files report
-    /// nothing unread here: their reader does not read character
-    /// formatting at all. A file whose header declares no PlcBteChpx has
-    /// no pages to miss and reports nothing either.
+    /// A Word 6.0/95 or Word 1.x/2.0 file, whose reader does not read
+    /// character formatting at all, and a header that places the
+    /// PlcBteChpx at offset 0, report it not read
+    /// ([`UnreadFkpPages::not_read`]). A file whose header gives the
+    /// PlcBteChpx no size has no pages to miss and reports nothing. A
+    /// character whose strikethrough or hidden text depends on styles whose
+    /// values are not known is reported too
+    /// ([`UnreadFkpPages::styles_unresolved`]).
     pub fn character_pages_unread(&self) -> UnreadFkpPages {
         self.character_pages_unread
     }
