@@ -98,7 +98,7 @@ const MM_SHAPEFILE: u16 = 0x0066;
 /// *and* a payload that is itself a valid WMF or DIB — the header alone
 /// has no magic number to tell it from other bytes.
 pub(super) fn picf_picture_at(data: &[u8], pos: usize) -> Option<(DocImage, usize)> {
-    let hdr = data.get(pos..pos + PICF_HEADER_SIZE)?;
+    let hdr = data.get(pos..pos.checked_add(PICF_HEADER_SIZE)?)?;
     let lcb = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let cb_header = u16::from_le_bytes([hdr[4], hdr[5]]) as usize;
     let mm = u16::from_le_bytes([hdr[6], hdr[7]]);

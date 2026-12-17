@@ -20,7 +20,7 @@ use super::images::{DocImage, ImageFormat, picf_picture_at};
 use super::papx::DocParagraph;
 use super::piece_table::{
     MAX_ENCLOSED_INSTRUCTION, Piece, decode_cp_range_symbols, enclosed_character,
-    extract_text_range_excluding_symbols, piece_backed_cp_end,
+    piece_backed_cp_end,
 };
 use super::sprm::ChpProps;
 use crate::cfb::blip::{BlipDiagnostics, extract_one_blip};
@@ -54,18 +54,23 @@ pub struct TextBoxPart {
     /// Where its shape is anchored, or the outermost group that holds it.
     /// `None` when the file has no anchor for it.
     pub anchor: Option<Place>,
+    /// The character it is anchored at is one Word shows, as
+    /// [`DrawingPart::shown`]; `true` when it has no anchor: nothing hides it.
+    pub shown: bool,
     /// It belongs to a header or footer.
     pub header: bool,
     /// Its paragraphs, by index in
     /// [`DocDocument::story_paragraph_list_info`](super::DocDocument::story_paragraph_list_info).
     pub paragraphs: Range<usize>,
-    /// Its fields: the instruction, and the result stored in the file (for a
-    /// `PAGE` field, the number at the last save).
+    /// Its fields: the instruction, a field's in its instruction written in
+    /// it (`= PAGE - 1`), and the result stored in the file (for a `PAGE`
+    /// field, the number at the last save), as many characters as its
+    /// paragraph's text has for it.
     pub fields: Vec<(String, String)>,
     /// Where each of `fields`' results starts: the paragraph, by its index in
     /// [`DocDocument::story_paragraph_list_info`](super::DocDocument::story_paragraph_list_info),
     /// and how many characters of its text come before the result. `None` for
-    /// a field with no result.
+    /// a field with no result. Read in the same pass as `fields`: one for each.
     pub field_places: Vec<Option<(usize, usize)>>,
 }
 
@@ -124,6 +129,9 @@ pub struct NotePart {
     pub endnote: bool,
     /// Where its mark is in the main text.
     pub mark: Place,
+    /// Its mark is a character Word shows, as [`DrawingPart::shown`]: a note
+    /// whose mark is hidden is not printed, and Word gives it no number.
+    pub shown: bool,
     /// Word numbers it; otherwise its mark is `custom`.
     pub auto: bool,
     /// The mark the author typed.
@@ -278,9 +286,10 @@ fn bounds(table: &[u8], at: (u32, u32), elem: usize) -> Option<(Vec<u32>, usize)
 /// the text leaves out too.
 const NO_TEXT: u16 = 0x1F;
 
-/// The text as 16-bit units indexed by CP, 8-bit bytes as they are: only the
-/// marks below U+0020 and the surrogates are looked for in it.
-fn units(word: &[u8], pieces: &[Piece], total: u32) -> Vec<u16> {
+/// The text as 16-bit units indexed by CP, an 8-bit byte as the `lid` code
+/// page has it (`codepage::decode_byte`, always a character of the BMP): the
+/// marks below U+0020 are the same either way.
+fn units(word: &[u8], pieces: &[Piece], total: u32, lid: u16) -> Vec<u16> {
     // A character takes at least a byte, whatever the piece table claims.
     let total = total
         .min(pieces.last().map_or(0, |p| p.cp_end))
@@ -292,7 +301,9 @@ fn units(word: &[u8], pieces: &[Piece], total: u32) -> Vec<u16> {
             let k = (cp - p.cp_start) as usize;
             let unit = if p.is_compressed {
                 word.get(((p.fc & !0x4000_0000) / 2) as usize + k)
-                    .map(|&b| u16::from(b))
+                    .and_then(|&b| {
+                        u16::try_from(u32::from(super::codepage::decode_byte(b, lid))).ok()
+                    })
             } else {
                 u16_at(word, p.fc as usize + 2 * k)
             };
@@ -318,7 +329,7 @@ struct OpenFields {
 impl OpenFields {
     /// Take the next unit; for one that closes a field, the characters the
     /// field gives where it is (see [`enclosed_character`]).
-    fn step(&mut self, unit: u16) -> usize {
+    fn step(&mut self, unit: u16) -> Option<String> {
         match unit {
             0x13 => {
                 self.in_result.push(false);
@@ -336,7 +347,7 @@ impl OpenFields {
                 if self.in_result.pop() == Some(false) {
                     self.in_instruction -= 1;
                     if self.in_instruction == 0 {
-                        return enclosed_character(&instruction).map_or(0, |t| t.chars().count());
+                        return enclosed_character(&instruction);
                     }
                 }
             },
@@ -349,7 +360,7 @@ impl OpenFields {
                 }
             },
         }
-        0
+        None
     }
 }
 
@@ -395,7 +406,7 @@ fn offsets_in_paragraphs<'p>(
                 continue;
             }
             let unit = units[cp];
-            count += fields.step(unit) as u32;
+            count += fields.step(unit).map_or(0, |t| t.chars().count()) as u32;
             let low = after_high && (0xDC00..0xE000).contains(&unit);
             after_high = (0xD800..0xDC00).contains(&unit);
             let mark = matches!(unit, 0x01 | 0x02 | 0x05 | 0x08 | 0x13..=0x15 | 0x1F);
@@ -706,12 +717,29 @@ fn within(all: &[DocParagraph], from: u32, to: u32) -> Range<usize> {
     a..b.max(a)
 }
 
-/// Where the result of each outermost field of `units` starts, as [`fields`]
-/// gives the fields: the CP of its first character not excluded, `None` for a
-/// field with none. `first` is the CP of `units[0]`.
-fn field_results(units: &[u16], first: u32, is_excluded: impl Fn(u32) -> bool) -> Vec<Option<u32>> {
+/// The characters a mark of the text stands for leave no text
+/// (`sanitize_text`), as [`offsets_in_paragraphs`] counts them.
+fn leaves_no_text(unit: u16) -> bool {
+    matches!(unit, 0x01 | 0x02 | 0x05 | 0x08 | 0x13..=0x15 | 0x1F)
+}
+
+/// The outermost fields of the story text `units` (`first` the CP of
+/// `units[0]`), read in one pass: each field's instruction, its result as its
+/// paragraph's text has it, and the CP where that result starts (`None` for a
+/// field with none). The result counts what [`offsets_in_paragraphs`] counts:
+/// a character outside every instruction that is no mark (a tab too), a
+/// surrogate pair once, what an enclosed character gives where its field
+/// closes.
+fn story_fields(
+    units: &[u16],
+    first: u32,
+    is_excluded: impl Fn(u32) -> bool,
+) -> Vec<(String, String, Option<u32>)> {
     let mut out = Vec::new();
-    let (mut depth, mut in_result, mut start) = (0usize, false, None);
+    let mut open = OpenFields::default();
+    let (mut depth, mut in_result) = (0usize, false);
+    let (mut instruction, mut result, mut start) = (String::new(), String::new(), None);
+    let mut after_high = false;
     for (k, &unit) in units.iter().enumerate() {
         let Some(cp) = u32::try_from(k).ok().and_then(|k| first.checked_add(k)) else {
             break;
@@ -719,25 +747,41 @@ fn field_results(units: &[u16], first: u32, is_excluded: impl Fn(u32) -> bool) -
         if is_excluded(cp) {
             continue;
         }
+        let low = after_high && (0xDC00..0xE000).contains(&unit);
+        after_high = (0xD800..0xDC00).contains(&unit);
+        // In its instruction: the innermost open field has no separator yet.
+        let in_instruction = open.in_result.last() == Some(&false);
+        let enclosed = open.step(unit);
         match unit {
             0x13 => {
                 depth += 1;
                 if depth == 1 {
                     in_result = false;
+                    instruction.clear();
+                    result.clear();
                     start = None;
                 }
             },
             0x14 if depth == 1 => in_result = true,
             0x15 if depth > 0 => {
                 depth -= 1;
+                if let Some(text) = enclosed.filter(|_| depth > 0 && in_result) {
+                    start.get_or_insert(cp);
+                    result.push_str(&text);
+                }
                 if depth == 0 {
-                    out.push(start);
+                    out.push((instruction.trim().to_string(), std::mem::take(&mut result), start));
                 }
             },
-            u if depth > 0 && in_result && start.is_none() => {
-                if char::from_u32(u32::from(u)).is_some_and(|c| !c.is_control()) {
-                    start = Some(cp);
+            _ if depth == 0 || leaves_no_text(unit) || low => {},
+            _ if !in_result => {
+                if in_instruction {
+                    instruction.extend(char_at(units, k).filter(|c| !c.is_control()));
                 }
+            },
+            _ if open.in_instruction == 0 => {
+                start.get_or_insert(cp);
+                result.push(char_at(units, k).unwrap_or(char::REPLACEMENT_CHARACTER));
             },
             _ => {},
         }
@@ -745,40 +789,15 @@ fn field_results(units: &[u16], first: u32, is_excluded: impl Fn(u32) -> bool) -
     out
 }
 
-/// The outermost fields of a story's raw text: instruction and stored result.
-fn fields(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let (mut depth, mut in_result) = (0usize, false);
-    let (mut instruction, mut result) = (String::new(), String::new());
-    for c in raw.chars() {
-        match c {
-            '\u{13}' => {
-                depth += 1;
-                if depth == 1 {
-                    in_result = false;
-                    instruction.clear();
-                    result.clear();
-                }
-            },
-            '\u{14}' if depth == 1 => in_result = true,
-            '\u{15}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    out.push((instruction.trim().to_string(), result.clone()));
-                }
-            },
-            c if depth > 0 && !c.is_control() => {
-                if in_result {
-                    &mut result
-                } else {
-                    &mut instruction
-                }
-                .push(c);
-            },
-            _ => {},
-        }
+/// The character at `units[k]`: a high surrogate with the low one after it as
+/// one; `None` for a surrogate on its own.
+fn char_at(units: &[u16], k: usize) -> Option<char> {
+    let unit = *units.get(k)?;
+    if (0xD800..0xDC00).contains(&unit) {
+        let low = *units.get(k + 1)?;
+        return char::decode_utf16([unit, low]).next()?.ok();
     }
-    out
+    char::from_u32(u32::from(unit))
 }
 
 /// For each section, whether its first page has a header and footer of its own
@@ -838,7 +857,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
     {
         starts[i + 1] = starts[i].saturating_add(len);
     }
-    let units = units(word, src.pieces, starts[7]);
+    let units = units(word, src.pieces, starts[7], fib.lid);
     let total = units.len() as u32;
     let visible = outside_instructions(&units, &starts);
     let excluded = resolve_excluded_cp_ranges(src.runs, total);
@@ -847,12 +866,6 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
         i > 0 && cp < excluded[i - 1].1
     };
     let shown = |cp: u32| visible.get(cp as usize) == Some(&true) && !is_excluded(cp);
-    let raw = |a: u32, b: u32| {
-        let first = excluded.partition_point(|r| r.1 <= a);
-        let last = excluded.partition_point(|r| r.0 < b);
-        let excluded = excluded.get(first..last).unwrap_or_default();
-        extract_text_range_excluding_symbols(word, src.pieces, a, b, fib.lid, excluded, src.symbols)
-    };
 
     // The header document: six separators for notes, then six stories for each
     // section ([MS-DOC] §2.8.22); the last CP bounds nothing.
@@ -860,24 +873,26 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
     hdd.pop();
     let offsets = OnceCell::new();
     let story_offsets = OnceCell::new();
-    // Where the results of the fields of the story text in [a, b) are.
-    let field_places = |a: u32, b: u32| -> Vec<Option<(usize, usize)>> {
+    // The fields of the story text in [a, b), and where their results are.
+    let fields_and_places = |a: u32, b: u32| {
         let story_units = units
             .get(a as usize..(b as usize).min(units.len()))
             .unwrap_or_default();
         let offsets: &Vec<u32> = story_offsets.get_or_init(|| {
             offsets_in_paragraphs(&units, src.main.iter().chain(src.stories), is_excluded)
         });
-        field_results(story_units, a, is_excluded)
+        story_fields(story_units, a, is_excluded)
             .into_iter()
-            .map(|cp| {
-                let cp = cp?;
-                let paragraph = src.stories.partition_point(|p| p.cp_end <= cp);
-                (paragraph < src.stories.len())
-                    .then(|| Some((paragraph, *offsets.get(cp as usize)? as usize)))
-                    .flatten()
+            .map(|(instruction, result, cp)| {
+                let place = cp.and_then(|cp| {
+                    let paragraph = src.stories.partition_point(|p| p.cp_end <= cp);
+                    (paragraph < src.stories.len())
+                        .then(|| Some((paragraph, *offsets.get(cp as usize)? as usize)))
+                        .flatten()
+                });
+                ((instruction, result), place)
             })
-            .collect()
+            .unzip::<_, _, Vec<_>, Vec<_>>()
     };
     let place = |header: bool, cp: u32| {
         let paragraph = || {
@@ -972,12 +987,18 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
             };
             let (a, b) = (base.saturating_add(cps[k]), base.saturating_add(cps[k + 1]));
             boxes.push((a, b, w, lid));
+            let anchor = anchor_of_shape[w].get(&lid).copied();
+            let (fields, field_places) = fields_and_places(a, b);
             out.text_boxes.push(TextBoxPart {
-                anchor: anchor_of_shape[w].get(&lid).map(|&cp| place(w == 1, cp)),
+                anchor: anchor.map(|cp| place(w == 1, cp)),
+                shown: anchor.is_none_or(|cp| {
+                    let base = if w == 1 { starts[HEADERS] } else { 0 };
+                    shown(base.saturating_add(cp))
+                }),
                 header: w == 1,
                 paragraphs: within(src.stories, a, b),
-                fields: fields(&raw(a, b)),
-                field_places: field_places(a, b),
+                fields,
+                field_places,
             });
         }
     }
@@ -1078,6 +1099,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
             out.notes.push(NotePart {
                 endnote,
                 mark: place(false, mark),
+                shown: shown(mark),
                 auto,
                 custom: if auto { None } else { typed() },
                 paragraphs: within(
@@ -1110,6 +1132,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
                     stated[story] = Some(out.headers.len());
                     let a = starts[HEADERS].saturating_add(a);
                     let b = starts[HEADERS].saturating_add(b - 1);
+                    let (fields, field_places) = fields_and_places(a, b);
                     out.headers.push(HeaderPart {
                         section,
                         story,
@@ -1119,8 +1142,8 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
                             _ => true,
                         },
                         paragraphs: within(src.stories, a, b),
-                        fields: fields(&raw(a, b)),
-                        field_places: field_places(a, b),
+                        fields,
+                        field_places,
                     });
                 }
                 if story >= 4 && title_page {
@@ -1132,4 +1155,30 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field's result is as many characters as its paragraph's text has for
+    /// it, from where that text has its first: a tab and a character past
+    /// U+FFFF count, a nested field's instruction does not; the instruction has
+    /// a nested field's.
+    #[test]
+    fn test_a_field_is_read_in_one_pass() {
+        let text = "\u{13}= \u{13}PAGE\u{14}2\u{15} - 1\u{14}\u{1F600}\t\u{201C}1\u{15}";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let fields = story_fields(&units, 10, |_| false);
+        let first = text.encode_utf16().position(|u| u == 0xD83D).unwrap() as u32;
+        assert_eq!(
+            fields,
+            [("= PAGE - 1".to_string(), "\u{1F600}\t\u{201C}1".to_string(), Some(10 + first))]
+        );
+        // A field with no result has no place; one left open is no field.
+        let units: Vec<u16> = "\u{13}PAGE\u{15}\u{13}NUMPAGES\u{14}3"
+            .encode_utf16()
+            .collect();
+        assert_eq!(story_fields(&units, 0, |_| false), [("PAGE".to_string(), String::new(), None)]);
+    }
 }

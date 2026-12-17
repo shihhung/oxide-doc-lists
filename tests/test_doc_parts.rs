@@ -483,6 +483,93 @@ fn test_parts_that_repeat_are_not_read_over_and_over() {
     assert!(large < small * 40, "8 times the input took {small:?}, then {large:?}");
 }
 
+/// A text box anchored at a hidden character, or a note whose mark is hidden,
+/// is not shown: Word prints neither, and gives the note no number.
+#[test]
+fn test_a_hidden_anchor_or_mark_is_not_shown() {
+    let _defaults = default_limits();
+    let shown = |sample: &PartsDoc| {
+        let doc = open(sample.build());
+        let parts = doc.parts();
+        (
+            parts.text_boxes.iter().map(|b| b.shown).collect::<Vec<_>>(),
+            parts.notes.iter().map(|n| n.shown).collect::<Vec<_>>(),
+        )
+    };
+    let mut sample = parts_sample();
+    assert_eq!(shown(&sample), (vec![true, true, true], vec![true, true, true]));
+    // sprmCFVanish on the first box's anchor and the first note's mark.
+    let anchor = sample.cp(0, "\u{8}a") as usize;
+    let mark = sample.cp(0, "\u{2}") as usize;
+    let vanish = || vec![0x3C, 0x08, 1];
+    sample.runs.extend([
+        (anchor - 3, Vec::new()),
+        (1, vanish()),
+        (mark - anchor - 1, Vec::new()),
+        (1, vanish()),
+    ]);
+    assert_eq!(shown(&sample), (vec![false, true, true], vec![false, true, true]));
+}
+
+/// A file cut short anywhere in its stories: each field has its place, and the
+/// text at a place is the field's result, however much of either is left.
+#[test]
+fn test_fields_and_their_places_agree_in_a_cut_file() {
+    let _defaults = default_limits();
+    let [word, table, data] = parts_sample().streams();
+    let utf16 = |t: &str| {
+        t.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>()
+    };
+    let find = |t: &str| {
+        let t = utf16(t);
+        word.windows(t.len())
+            .position(|w| w == t)
+            .expect("the text is there")
+    };
+    let mut checked = 0;
+    for len in find("Page ")..word.len() {
+        let bytes = cfb_with_streams(&[
+            ("WordDocument", &word[..len]),
+            ("0Table", &table),
+            ("Data", &data),
+        ]);
+        let Ok(doc) = DocDocument::from_reader(Cursor::new(bytes)) else {
+            continue;
+        };
+        let stories = doc.story_paragraph_list_info();
+        let parts = doc.parts();
+        let all = parts
+            .headers
+            .iter()
+            .map(|h| (&h.fields, &h.field_places))
+            .chain(
+                parts
+                    .text_boxes
+                    .iter()
+                    .map(|b| (&b.fields, &b.field_places)),
+            );
+        for (fields, places) in all {
+            assert_eq!(fields.len(), places.len(), "cut at {len}");
+            for ((_, result), place) in fields.iter().zip(places) {
+                let Some((paragraph, at)) = place else {
+                    continue;
+                };
+                let text: String = stories[*paragraph]
+                    .text
+                    .chars()
+                    .skip(*at)
+                    .take(result.chars().count())
+                    .collect();
+                assert_eq!(&text, result, "cut at {len}");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
 /// A character enclosed with Word's "Enclose Characters" (an `EQ` field with no
 /// result) reads as ① in every reader; round another frame, as the character.
 #[test]
