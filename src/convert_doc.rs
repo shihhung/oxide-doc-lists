@@ -1083,6 +1083,7 @@ fn styled_span(text: &str, props: &ChpProps) -> TextSpan {
         highlight: props.highlight,
         all_caps: props.all_caps,
         small_caps: props.small_caps,
+        font_name: props.symbol_font().map(str::to_string),
         ..TextSpan::plain(text)
     }
 }
@@ -1148,14 +1149,24 @@ fn push_segment(
             .iter()
             .find(|(r, _)| r.start <= a && b <= r.end)
             .map(|(_, p)| p);
-        let mut span = match props {
-            Some(p) => styled_span(slice, p),
-            None => TextSpan::plain(slice),
+        let mut push = |text: &str| {
+            let mut span = match props {
+                Some(p) => styled_span(text, p),
+                None => TextSpan::plain(text),
+            };
+            if let Some(h) = hyperlink {
+                span.hyperlink = Some(h.url.clone());
+            }
+            out.push(InlineContent::Text(span));
         };
-        if let Some(h) = hyperlink {
-            span.hyperlink = Some(h.url.clone());
+        if props.and_then(ChpProps::symbol_font).is_some() {
+            // Each symbol is a span of its own, its font's name beside it.
+            for (at, c) in slice.char_indices() {
+                push(&slice[at..at + c.len_utf8()]);
+            }
+        } else {
+            push(slice);
         }
-        out.push(InlineContent::Text(span));
     }
 }
 

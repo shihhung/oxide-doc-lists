@@ -72,7 +72,9 @@ fn test_no_per_element_type_grows() {
         crate::doc::element_types::FkpParagraph => 32,
         crate::doc::element_types::FkpRun => 32,
         crate::doc::element_types::PapProps => 176,
-        crate::doc::element_types::ChpProps => 40,
+        // The font of ASCII text (most runs state it) and the box of what few
+        // runs set, over the 40 bytes of the rest.
+        crate::doc::element_types::ChpProps => 56,
         crate::doc::element_types::TapCellInfo => 4,
         crate::doc::element_types::Piece => 40,
         // .ppt

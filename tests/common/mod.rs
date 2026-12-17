@@ -268,6 +268,43 @@ pub fn build_doc_streams(
     build_streams(paras, subdocs, tweaks, &[], &[])
 }
 
+/// Give a built document's text character runs of its own: `runs` are
+/// `(characters, grpprl)` from the start of the text, at most 20, replacing any
+/// `PlcfBteChpx` it has. The page goes at the end of the WordDocument stream.
+#[allow(dead_code)]
+pub fn with_char_runs(word_doc: &mut Vec<u8>, table: &mut Vec<u8>, runs: &[(usize, Vec<u8>)]) {
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    // The Clx is one Pcdt of one piece: a marker, a size, two CPs, then the
+    // Pcd, whose FcCompressed is 2 bytes in.
+    let text_offset = u32_at(table, u32_at(word_doc, 0x01A2) as usize + 5 + 8 + 2);
+    let mut page = [0u8; 512];
+    let rgb = 4 * (runs.len() + 1);
+    let mut at = (rgb + runs.len() + 1) & !1;
+    let mut fc = text_offset;
+    page[..4].copy_from_slice(&fc.to_le_bytes());
+    for (k, (chars, grpprl)) in runs.iter().enumerate() {
+        fc += 2 * *chars as u32;
+        page[4 * k + 4..4 * k + 8].copy_from_slice(&fc.to_le_bytes());
+        if grpprl.is_empty() {
+            continue;
+        }
+        page[rgb + k] = (at / 2) as u8;
+        page[at] = grpprl.len() as u8;
+        page[at + 1..at + 1 + grpprl.len()].copy_from_slice(grpprl);
+        at = (at + 2 + grpprl.len()) & !1;
+    }
+    page[511] = runs.len() as u8;
+    word_doc.resize(word_doc.len().next_multiple_of(512), 0);
+    let pn = (word_doc.len() / 512) as u32;
+    word_doc.extend_from_slice(&page);
+    let plc = table.len() as u32;
+    for v in [text_offset, fc, pn] {
+        table.extend_from_slice(&v.to_le_bytes());
+    }
+    word_doc[0x00FA..0x00FE].copy_from_slice(&plc.to_le_bytes());
+    word_doc[0x00FE..0x0102].copy_from_slice(&12u32.to_le_bytes());
+}
+
 /// Append a `PlcfandTxt` ([MS-DOC] "PlcfandTxt", the comment-body boundary
 /// CPs `aCP`: `n + 2` entries for `n` comments) and a `PlcfandRef` of `n`
 /// 30-byte `ATRDPre10` entries to a built document's Table stream and point

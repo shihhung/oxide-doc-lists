@@ -25,6 +25,8 @@
 //! list/tab-stop PR, not here. The fixtures pass either way only because their
 //! `cb < 256`, so a ≥12-column table is what exposes the difference.
 
+use std::sync::Arc;
+
 use crate::ir::{
     LineSpacing, ParagraphAlignment, TabAlignment, TabLeader, TabStop, UnderlineStyle,
     VerticalAlign,
@@ -1066,6 +1068,9 @@ pub struct ChpProps {
     /// outside U+0020..U+007F, which is where the private-use characters of a
     /// symbol font are. `None` when the run does not set it.
     pub ftc_other: Option<u16>,
+    /// `sprmCRgFtc0` (0x4A4F): the font-table index of the font used for
+    /// U+0020..U+007F. `None` when the run does not set it.
+    pub ftc_ascii: Option<u16>,
     /// `sprmCIstd` (0x4A30): the `istd` of the character style applied to
     /// the run. `None` when the run applies none.
     pub istd_char: Option<u16>,
@@ -1094,6 +1099,20 @@ pub struct ChpProps {
     /// `sprmCHighlight` (0x2A0C): highlight colour, resolved from its `Ico`
     /// index. `None` for `0` (no highlight).
     pub highlight: Option<[u8; 3]>,
+    /// What few runs set, apart so that the others do not carry its bytes.
+    pub rare: Option<Box<RareChpProps>>,
+}
+
+/// The character properties few runs have ([`ChpProps::rare`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RareChpProps {
+    /// `sprmCSymbol` (0x6A09), a `CSymbolOperand` ([MS-DOC] §2.9.47): the
+    /// font-table index and the character code of the symbol the run's U+0028
+    /// stands for.
+    pub symbol: Option<(u16, u16)>,
+    /// In the runs of a paragraph's text: the characters are in this symbol
+    /// font ([`super::fonts`]).
+    pub symbol_font: Option<Arc<str>>,
 }
 
 impl ChpProps {
@@ -1111,14 +1130,22 @@ impl ChpProps {
         }
     }
 
+    /// The symbol font a paragraph's text run is in
+    /// ([`RareChpProps::symbol_font`]).
+    pub fn symbol_font(&self) -> Option<&str> {
+        self.rare.as_ref()?.symbol_font.as_deref()
+    }
+
     /// These properties as the text spans of a paragraph see them: without
-    /// the two that decide how a symbol-font character reads (`ftc_other`,
-    /// `istd_char`) and show nowhere in a span, so that runs which differ in
-    /// those alone stay one span.
+    /// those that decide which characters are symbols (`ftc_other`,
+    /// `ftc_ascii`, `istd_char`, `rare`) and show nowhere in a span, so that
+    /// runs which differ in those alone stay one span.
     pub fn for_spans(&self) -> Self {
         Self {
             ftc_other: None,
+            ftc_ascii: None,
             istd_char: None,
+            rare: None,
             toggles: StyleToggles::default(),
             ..self.clone()
         }
@@ -1269,6 +1296,27 @@ chp_sprm_dispatch! {
             props.istd_char = Some(u16::from_le_bytes([operand[0], operand[1]]));
             props.toggles.apply(0x4A30, operand);
             props.resolve_toggles(ToggleValues::default());
+        }
+    }
+
+    /// Signed 2-byte integer (spra 2): an index into the font table of the font
+    /// used for U+0020..U+007F ([MS-DOC] §2.6.1). A negative operand is ignored,
+    /// as `sprmCRgFtc2`'s is.
+    "sprmCRgFtc0" @ "2.6.1" => [0x4A4F] (props, operand) {
+        if operand.len() >= 2 {
+            let ftc = i16::from_le_bytes([operand[0], operand[1]]);
+            props.ftc_ascii = u16::try_from(ftc).ok();
+        }
+    }
+
+    /// CSymbolOperand (4 bytes, spra 3): `ftc`, an index into the font table,
+    /// then `xchar`, the character's code in that font ([MS-DOC] §2.9.47).
+    "sprmCSymbol" @ "2.6.1" => [0x6A09] (props, operand) {
+        if operand.len() >= 4 {
+            props.rare.get_or_insert_default().symbol = Some((
+                u16::from_le_bytes([operand[0], operand[1]]),
+                u16::from_le_bytes([operand[2], operand[3]]),
+            ));
         }
     }
 
@@ -2188,7 +2236,9 @@ mod tests {
         (0x2A3E, "sprmCKul"),
         (0x6870, "sprmCCv"),
         (0x4A43, "sprmCHps"),
+        (0x4A4F, "sprmCRgFtc0"),
         (0x4A51, "sprmCRgFtc2"),
+        (0x6A09, "sprmCSymbol"),
         (0x4A30, "sprmCIstd"),
         (0x0837, "sprmCFStrike"),
         (0x2A53, "sprmCFDStrike"),
@@ -2257,6 +2307,17 @@ mod tests {
         assert_eq!(extract_chp_props(&[0x51, 0x4A, 0xFF, 0xFF]).ftc_other, None);
         assert_eq!(extract_chp_props(&[0x4F, 0x4A, 0x01, 0x00]).ftc_other, None); // sprmCRgFtc0 is not it
         assert_eq!(ChpProps::default().ftc_other, None);
+    }
+
+    /// `sprmCRgFtc0` is read as `sprmCRgFtc2` is, and `sprmCSymbol` whole or
+    /// not at all.
+    #[test]
+    fn test_the_font_of_ascii_text_and_a_placed_symbol_are_read() {
+        assert_eq!(extract_chp_props(&[0x4F, 0x4A, 0x03, 0x00]).ftc_ascii, Some(3));
+        assert_eq!(extract_chp_props(&[0x4F, 0x4A, 0xFF, 0xFF]).ftc_ascii, None);
+        let symbol = |g: &[u8]| extract_chp_props(g).rare.and_then(|r| r.symbol);
+        assert_eq!(symbol(&[0x09, 0x6A, 0x02, 0x00, 0xA8, 0xF0]), Some((2, 0xF0A8)));
+        assert_eq!(symbol(&[0x09, 0x6A, 0x02, 0x00, 0xA8]), None);
     }
 
     #[test]

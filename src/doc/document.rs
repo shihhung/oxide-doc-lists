@@ -11,7 +11,7 @@ use super::chpx::{
 };
 use super::error::{DocError, Result};
 use super::fib::Fib;
-use super::fonts::{SymbolRuns, parse_symbol_fonts};
+use super::fonts::{SymbolRuns, is_symbol_font, parse_font_names};
 use super::images::{DocImage, extract_images_diagnosed};
 use super::list_format::ListFormatting;
 use super::papx::{
@@ -1028,7 +1028,10 @@ impl DocDocument {
                 },
                 cp_end: p.cp_end,
                 cell_merge: p.props.tap.as_ref().map_or_else(Vec::new, |tap| {
-                    tap.cells.iter().map(|c| ((c.rgf >> 5) & 0x03) as u8).collect()
+                    tap.cells
+                        .iter()
+                        .map(|c| ((c.rgf >> 5) & 0x03) as u8)
+                        .collect()
                 }),
             })
             .collect()
@@ -1085,8 +1088,8 @@ impl DocDocument {
 /// Whether the file carries a VBA project: Word keeps it in a root
 /// `Macros` storage holding the `VBA` storage ([MS-OVBA] §2.2.1 project
 /// storage; Excel's equivalent root storage is `_VBA_PROJECT_CUR`).
-/// The runs of the document set in a symbol font (see [`super::fonts`]):
-/// nothing is computed for a document whose font table names none.
+/// The symbols of the document (see [`super::fonts`]): nothing is computed for
+/// a document whose font table names no symbol font and whose runs place none.
 fn symbol_runs(
     word_doc: &[u8],
     table: &[u8],
@@ -1094,8 +1097,14 @@ fn symbol_runs(
     chpx_runs: &[FkpRun],
     pieces: &[Piece],
 ) -> SymbolRuns {
-    let fonts = parse_symbol_fonts(table, fib.fc_sttbf_ffn, fib.lcb_sttbf_ffn);
-    if fonts.iter().all(Option::is_none) {
+    const SPRM_C_SYMBOL: [u8; 2] = 0x6A09u16.to_le_bytes(); // [MS-DOC] §2.6.1
+    let names = parse_font_names(table, fib.fc_sttbf_ffn, fib.lcb_sttbf_ffn);
+    let symbol_fonts: Vec<bool> = names.iter().map(|n| is_symbol_font(n)).collect();
+    let mut grpprls = chpx_runs
+        .iter()
+        .map(|r| &r.grpprl)
+        .chain(pieces.iter().map(|p| &p.prm_grpprl));
+    if !symbol_fonts.contains(&true) && !grpprls.any(|g| g.windows(2).any(|w| w == SPRM_C_SYMBOL)) {
         return SymbolRuns::none();
     }
     let styles = parse_style_sheet(table, fib).styles;
@@ -1103,7 +1112,7 @@ fn symbol_runs(
     // are the paragraphs' styles needed.
     let style_names_symbol_font = styles.iter().any(|s| {
         s.own_ftc_other
-            .is_some_and(|i| fonts.get(usize::from(i)).copied().flatten().is_some())
+            .is_some_and(|i| symbol_fonts.get(usize::from(i)) == Some(&true))
     });
     let paragraphs =
         if style_names_symbol_font && fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
@@ -1118,7 +1127,7 @@ fn symbol_runs(
         } else {
             Vec::new()
         };
-    SymbolRuns::from_runs(&resolve_chp_cp_runs(chpx_runs, pieces), &fonts, &styles, &paragraphs)
+    SymbolRuns::from_runs(&resolve_chp_cp_runs(chpx_runs, pieces), names, &styles, &paragraphs)
 }
 
 /// When the header's version is not a Word version its language is lost: take

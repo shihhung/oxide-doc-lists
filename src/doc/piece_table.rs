@@ -9,6 +9,8 @@
 //! - Unicode (UTF-16LE): 2 bytes per character, fc is used directly
 
 use super::error::{DocError, Result};
+use std::sync::Arc;
+
 use super::fonts::{SymbolRuns, push_utf16};
 
 /// A single piece descriptor.
@@ -327,8 +329,8 @@ pub fn extract_text_range(
     extract_text_range_symbols(word_doc, pieces, range_start, range_end, lid, &SymbolRuns::none())
 }
 
-/// As [`extract_text_range`], with the characters of the runs in a symbol
-/// font (`symbols`) read by that font's table.
+/// As [`extract_text_range`], with the symbols of `symbols` as
+/// [`SymbolRuns::symbol_at`] gives them.
 pub fn extract_text_range_symbols(
     word_doc: &[u8],
     pieces: &[Piece],
@@ -363,8 +365,12 @@ pub fn extract_text_range_symbols(
             let byte_count = char_count as usize;
 
             if byte_offset + byte_count <= word_doc.len() {
-                for &b in &word_doc[byte_offset..byte_offset + byte_count] {
-                    text.push(super::codepage::decode_byte(b, lid));
+                let bytes = &word_doc[byte_offset..byte_offset + byte_count];
+                for (cp, &b) in (piece.cp_start + skip..).zip(bytes) {
+                    let symbol = symbols.symbol_at(cp, u16::from(b));
+                    text.push(
+                        symbol.map_or_else(|| super::codepage::decode_byte(b, lid), |(c, _)| c),
+                    );
                 }
             }
         } else {
@@ -379,7 +385,7 @@ pub fn extract_text_range_symbols(
                         u16::from_le_bytes([word_doc[o], word_doc[o + 1]])
                     })
                     .collect();
-                push_utf16(&mut text, &chars, piece.cp_start + skip, symbols);
+                push_utf16(&mut text, &chars, piece.cp_start + skip, symbols, &mut Vec::new());
             }
         }
     }
@@ -489,6 +495,9 @@ pub(crate) fn piece_backed_cp_end(piece: &Piece, word_doc_len: usize) -> u32 {
 /// exactly where it belongs, and compressed (8-bit) pieces are decoded by
 /// their own stride. A truncated/out-of-range segment is skipped per-CP
 /// rather than dropping the entire piece, which keeps later ranges aligned.
+///
+/// Returns the text and, for each symbol in it, its position and the name of
+/// its font.
 pub(crate) fn decode_cp_range_symbols(
     word_doc: &[u8],
     pieces: &[Piece],
@@ -496,10 +505,11 @@ pub(crate) fn decode_cp_range_symbols(
     cp_end: u32,
     lid: u16,
     symbols: &SymbolRuns,
-) -> String {
+) -> (String, Vec<(u32, Arc<str>)>) {
     let mut out = String::new();
+    let mut fonts = Vec::new();
     if cp_end <= cp_start {
-        return out;
+        return (out, fonts);
     }
     // The pieces are in CP order (`parse_plc_pcd` drops a piece whose range
     // runs backwards, and each starts where the previous ends), so
@@ -533,7 +543,13 @@ pub(crate) fn decode_cp_range_symbols(
             for cp in seg_start..seg_end {
                 let off = base + (cp - piece.cp_start) as usize;
                 if off < word_doc.len() {
-                    out.push(super::codepage::decode_byte(word_doc[off], lid));
+                    let b = word_doc[off];
+                    if let Some((c, font)) = symbols.symbol_at(cp, u16::from(b)) {
+                        out.push(c);
+                        fonts.extend(font.map(|name| (cp, Arc::clone(name))));
+                    } else {
+                        out.push(super::codepage::decode_byte(b, lid));
+                    }
                 }
             }
         } else {
@@ -545,10 +561,10 @@ pub(crate) fn decode_cp_range_symbols(
                     u16s.push(u16::from_le_bytes([word_doc[off], word_doc[off + 1]]));
                 }
             }
-            push_utf16(&mut out, &u16s, seg_start, symbols);
+            push_utf16(&mut out, &u16s, seg_start, symbols, &mut fonts);
         }
     }
-    out
+    (out, fonts)
 }
 
 /// As [`decode_cp_range_symbols`], with no run in a symbol font.
@@ -560,7 +576,7 @@ pub(crate) fn decode_cp_range(
     cp_end: u32,
     lid: u16,
 ) -> String {
-    decode_cp_range_symbols(word_doc, pieces, cp_start, cp_end, lid, &SymbolRuns::none())
+    decode_cp_range_symbols(word_doc, pieces, cp_start, cp_end, lid, &SymbolRuns::none()).0
 }
 
 /// Convert a CP1252 byte to a Unicode char.
@@ -864,6 +880,43 @@ mod tests {
                 assert_eq!(got, text(a, a + len), "range {a}+{len}");
             }
         }
+    }
+
+    /// In 8-bit text a symbol's code is its byte, before the code page reads it.
+    #[test]
+    fn test_symbols_in_8_bit_text_are_read_by_their_bytes() {
+        use crate::doc::sprm::{ChpProps, RareChpProps};
+        let props = |ftc_ascii, ftc_other, symbol| ChpProps {
+            ftc_ascii,
+            ftc_other,
+            rare: Some(Box::new(RareChpProps {
+                symbol,
+                ..RareChpProps::default()
+            })),
+            ..ChpProps::default()
+        };
+        let runs = [
+            (0, 2, props(Some(0), Some(0), None)),
+            (2, 3, props(None, None, Some((0, 0xF0FE)))),
+        ];
+        let names = vec![Arc::from("Wingdings")];
+        let symbols = SymbolRuns::from_runs(&runs, names, &[], &[]);
+        // 0x93 is a curly quotation mark in Windows-1252.
+        let word_doc = b"R\x93(R\x93(";
+        let pieces = [Piece {
+            cp_start: 0,
+            cp_end: 6,
+            fc: 0x4000_0000,
+            is_compressed: true,
+            prm_grpprl: Vec::new(),
+        }];
+        let text = "\u{F052}\u{F093}\u{F0FE}R\u{201C}(";
+        let flat = extract_text_range_symbols(word_doc, &pieces, 0, 6, 0x0409, &symbols);
+        assert_eq!(flat, text);
+        let (decoded, fonts) = decode_cp_range_symbols(word_doc, &pieces, 0, 6, 0x0409, &symbols);
+        assert_eq!(decoded, text);
+        let at: Vec<u32> = fonts.iter().map(|&(cp, _)| cp).collect();
+        assert_eq!(at, [0, 1, 2]);
     }
 
     #[test]

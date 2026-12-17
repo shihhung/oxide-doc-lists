@@ -26,7 +26,7 @@ use super::fonts::SymbolRuns;
 use super::piece_table::{
     HyperlinkSpan, Piece, decode_cp_range_symbols, sanitize_text_with_hyperlinks_and_chp,
 };
-use super::sprm::{ChpProps, HugeBudget, PapProps};
+use super::sprm::{ChpProps, HugeBudget, PapProps, RareChpProps};
 use super::sprm::{LevelSource, OutlineLevel};
 use super::styles::{StyleDef, heading_level_for_istd, style_name_for_istd};
 
@@ -97,7 +97,8 @@ pub(crate) fn paragraph_style_ranges(
     stretches.sort_unstable_by_key(|&(a, b, _)| (a, b));
     let symbols = SymbolRuns::none();
     let is_mark = |cp: u32| {
-        let c = decode_cp_range_symbols(word_doc, pieces, cp, cp.saturating_add(1), lid, &symbols);
+        let (c, _) =
+            decode_cp_range_symbols(word_doc, pieces, cp, cp.saturating_add(1), lid, &symbols);
         match c.chars().next() {
             Some('\r' | '\u{7}') => true,
             Some('\u{C}') => section_ends.binary_search(&cp.saturating_add(1)).is_ok(),
@@ -766,12 +767,14 @@ pub fn build_paragraphs_symbols(
             cursor = seg_b;
             let segments = resolve_chp_segments(sorted_chp_runs, seg_a, seg_b);
             for (seg_start, seg_end, props) in &segments {
-                let chunk =
+                let (chunk, fonts) =
                     decode_cp_range_symbols(word_doc, pieces, *seg_start, *seg_end, lid, symbols);
+                let mut fonts = fonts.into_iter().peekable();
                 let mut cp = *seg_start;
                 for ch in chunk.chars() {
                     let this_cp = cp;
                     cp = cp.saturating_add(ch.len_utf16() as u32);
+                    let font = fonts.next_if(|&(at, _)| at == this_cp);
                     let is_mark = matches!(ch, '\r' | '\u{7}')
                         || (ch == '\u{C}'
                             && section_ends
@@ -789,7 +792,14 @@ pub fn build_paragraphs_symbols(
                         continue;
                     }
                     buf.push(ch);
-                    buf_props.push(props.for_spans());
+                    let mut span_props = props.for_spans();
+                    if let Some((_, name)) = font {
+                        span_props.rare = Some(Box::new(RareChpProps {
+                            symbol_font: Some(name),
+                            ..RareChpProps::default()
+                        }));
+                    }
+                    buf_props.push(span_props);
                     if is_mark {
                         emit_paragraph(
                             &mut buf,

@@ -331,12 +331,12 @@ name = "office-oxide-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
- "office_oxide",
+ "oxide-doc-lists",
  "zip",
 ]
 
 [[package]]
-name = "office_oxide"
+name = "oxide-doc-lists"
 version = "0.1.17"
 dependencies = [
  "aes",

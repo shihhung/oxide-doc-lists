@@ -1,16 +1,30 @@
-//! The runs of a `.doc` whose font is a symbol font.
+//! The characters of a `.doc` that are in a symbol font.
 //!
-//! Symbol, Wingdings, Wingdings 2 and 3 and Webdings store their text as
-//! private-use characters (`U+F000` plus the font's byte). A character outside
-//! U+0020..U+007F takes its font from `sprmCRgFtc2` ([MS-DOC] §2.6.1), an
-//! index into the font table (`SttbfFfn`, §2.9.286). [`parse_symbol_fonts`]
-//! reads that table, and [`SymbolRuns`] says which characters of the text are
-//! in a symbol font, so the decoder can replace them with the font's own
-//! characters ([`crate::core::symbol_font`]).
+//! Wingdings, Wingdings 2 and Webdings draw their own pictures for the codes
+//! of ordinary characters, so the text alone does not say what Word shows. A
+//! file has them in three ways:
+//!
+//! - placed with "Insert Symbol": a U+0028 whose run names the font and the
+//!   code (`sprmCSymbol`, [MS-DOC] §2.6.1);
+//! - typed as a private-use character, `U+F000` plus the font's code;
+//! - typed as the plain code, U+0021 to U+00FF, in a run set in the font.
+//!
+//! [`SymbolRuns`] says which character is one, and the decoder gives each the
+//! same way: `U+F000` plus the code, with the name of its font beside it
+//! ([`TextSpan::font_name`](crate::ir::TextSpan::font_name) in the IR). What
+//! the font draws for the code is left to the caller. A symbol is one UTF-16
+//! unit in the file and in the text given, so the character positions of what
+//! follows it hold.
+//!
+//! The font of a character is an index into the font table (`SttbfFfn`,
+//! §2.9.286): `sprmCRgFtc0` gives it for U+0020..U+007F and `sprmCRgFtc2` for
+//! the characters outside it.
+
+use std::sync::Arc;
 
 use super::sprm::ChpProps;
 use super::styles::{StyleDef, style_ftc_other};
-use crate::core::symbol_font::{SymbolFont, char_for, symbol_font};
+use crate::core::symbol_font::{SymbolFont, symbol_font};
 
 /// `cData` MUST NOT exceed this ([MS-DOC] §2.9.286).
 const MAX_FONTS: usize = 0x7FF0;
@@ -18,15 +32,23 @@ const MAX_FONTS: usize = 0x7FF0;
 /// `ixchSzAlt` (1), `panose` (10) and `fs` (24); the UTF-16 name follows.
 const FFN_FIXED_LEN: usize = 39;
 
-/// For each entry of the `SttbfFfn` at `fc`/`lcb` in the table stream, the
-/// symbol font it names, if any. Bounded by the structure and the stream: a
-/// damaged table gives a short list, never an error.
-pub(crate) fn parse_symbol_fonts(table: &[u8], fc: u32, lcb: u32) -> Vec<Option<SymbolFont>> {
-    let mut fonts = Vec::new();
-    for_each_font(table, fc, lcb, |ffn| {
-        fonts.push(symbol_font(&ffn_name(ffn)));
-    });
-    fonts
+/// The name of each font of the `SttbfFfn` at `fc`/`lcb` in the table stream,
+/// in order. Bounded by the structure and the stream: a damaged table gives a
+/// short list, never an error.
+pub(crate) fn parse_font_names(table: &[u8], fc: u32, lcb: u32) -> Vec<Arc<str>> {
+    let mut names = Vec::new();
+    for_each_font(table, fc, lcb, |ffn| names.push(Arc::from(ffn_name(ffn))));
+    names
+}
+
+/// Whether text set in the font `name` is read as symbols: the fonts forms
+/// draw their boxes and ticks with. Not Symbol, whose text is Greek letters
+/// and mathematical signs, nor Wingdings 3, whose glyphs are arrows.
+pub(crate) fn is_symbol_font(name: &str) -> bool {
+    matches!(
+        symbol_font(name),
+        Some(SymbolFont::Wingdings | SymbolFont::Wingdings2 | SymbolFont::Webdings)
+    )
 }
 
 /// The name of the font an `FFN` describes.
@@ -99,116 +121,190 @@ pub(crate) fn language_from_font_charsets(table: &[u8], fc: u32, lcb: u32) -> Op
     Some((chs, super::codepage::lid_for_charset(chs)?))
 }
 
-/// The character positions whose run is in a symbol font.
-#[derive(Debug, Clone)]
+/// Which characters of the text are in a symbol font, by character position.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SymbolRuns {
-    /// Runs that state their font (directly or through a character style):
-    /// `(start, end, font)`, sorted by `start`. `None` is a run set in some
-    /// other font, which must not fall through to its paragraph's.
-    runs: Vec<(u32, u32, Option<SymbolFont>)>,
-    /// Paragraphs whose style gives them a symbol font, sorted by `start`.
-    paragraphs: Vec<(u32, u32, SymbolFont)>,
-    /// No range puts any character in a symbol font.
-    empty: bool,
+    /// The font table's names.
+    names: Vec<Arc<str>>,
+    /// Runs that state the font of the characters outside U+0020..U+007F
+    /// (directly or through a character style): `(start, end, font)`, sorted
+    /// by `start`. `None` is a run in a font that is no symbol font, which
+    /// must not fall through to its paragraph's.
+    other: Vec<(u32, u32, Option<u16>)>,
+    /// Paragraphs whose style gives those characters a symbol font, sorted by
+    /// `start`.
+    paragraphs: Vec<(u32, u32, u16)>,
+    /// Runs whose own `sprmCRgFtc0` is a symbol font, sorted by `start`.
+    ascii: Vec<(u32, u32, u16)>,
+    /// Runs with a `sprmCSymbol`, `(start, end, font, code)`, sorted by
+    /// `start`.
+    placed: Vec<(u32, u32, u16, u16)>,
 }
 
 impl SymbolRuns {
-    /// No run is in a symbol font.
+    /// No character is in a symbol font.
     pub(crate) fn none() -> Self {
-        Self {
-            runs: Vec::new(),
-            paragraphs: Vec::new(),
-            empty: true,
-        }
+        Self::default()
     }
 
-    /// The symbol-font ranges among `cp_runs` (every character run of the
-    /// document with its properties, as character positions), given the
-    /// document's `fonts` ([`parse_symbol_fonts`]).
+    /// The symbols among `cp_runs` (every character run of the document with
+    /// its properties, as character positions), given the names of the
+    /// document's fonts ([`parse_font_names`]).
     ///
-    /// A run's font is its own `sprmCRgFtc2`, else the one its character
-    /// style gives; a run with neither is in its paragraph's style font, from
-    /// `paragraphs` (`(start, end, istd)`), so a symbol-font paragraph style
-    /// reaches the runs that carry no font of their own ([MS-DOC] §2.4.6.1
-    /// applies the paragraph style, then the character style, then the run).
+    /// The font of a character outside U+0020..U+007F is its run's own
+    /// `sprmCRgFtc2`, else the one its character style gives; a run with
+    /// neither is in its paragraph's style font, from `paragraphs` (`(start,
+    /// end, istd)`), so a symbol-font paragraph style reaches the runs that
+    /// carry no font of their own ([MS-DOC] §2.4.6.1 applies the paragraph
+    /// style, then the character style, then the run). For U+0020..U+007F only
+    /// the run's own `sprmCRgFtc0` is read, not a style's.
     pub(crate) fn from_runs(
         cp_runs: &[(u32, u32, ChpProps)],
-        fonts: &[Option<SymbolFont>],
+        names: Vec<Arc<str>>,
         styles: &[StyleDef],
         paragraphs: &[(u32, u32, u16)],
     ) -> Self {
-        if fonts.iter().all(Option::is_none) {
-            return Self::none();
+        let symbol: Vec<bool> = names.iter().map(|n| is_symbol_font(n)).collect();
+        let is_symbol = |index: u16| symbol.get(usize::from(index)).copied().unwrap_or(false);
+        let runs = || cp_runs.iter().filter(|(start, end, _)| end > start);
+        let mut other = Vec::new();
+        let mut ascii = Vec::new();
+        let mut in_paragraphs = Vec::new();
+        if symbol.contains(&true) {
+            other = runs()
+                .filter_map(|(start, end, props)| {
+                    let index = props
+                        .ftc_other
+                        .or_else(|| style_ftc_other(styles, props.istd_char?))?;
+                    Some((*start, *end, Some(index).filter(|&i| is_symbol(i))))
+                })
+                .collect();
+            ascii = runs()
+                .filter_map(|(start, end, props)| {
+                    Some((*start, *end, props.ftc_ascii.filter(|&i| is_symbol(i))?))
+                })
+                .collect();
+            in_paragraphs = paragraphs
+                .iter()
+                .filter(|(start, end, _)| end > start)
+                .filter_map(|&(start, end, istd)| {
+                    let index = style_ftc_other(styles, istd)?;
+                    is_symbol(index).then_some((start, end, index))
+                })
+                .collect();
         }
-        let font_of = |index: u16| fonts.get(usize::from(index)).copied().flatten();
-        let mut runs: Vec<_> = cp_runs
-            .iter()
-            .filter(|(start, end, _)| end > start)
+        let mut placed: Vec<_> = runs()
             .filter_map(|(start, end, props)| {
-                let index = props
-                    .ftc_other
-                    .or_else(|| style_ftc_other(styles, props.istd_char?))?;
-                Some((*start, *end, font_of(index)))
+                let (font, code) = props.rare.as_ref()?.symbol?;
+                Some((*start, *end, font, code))
             })
             .collect();
-        runs.sort_by_key(|&(start, ..)| start);
-        let mut paragraphs: Vec<_> = paragraphs
-            .iter()
-            .filter(|(start, end, _)| end > start)
-            .filter_map(|&(start, end, istd)| {
-                Some((start, end, font_of(style_ftc_other(styles, istd)?)?))
-            })
-            .collect();
-        paragraphs.sort_by_key(|&(start, ..)| start);
-        let empty = paragraphs.is_empty() && runs.iter().all(|r| r.2.is_none());
+        other.sort_by_key(|&(start, ..)| start);
+        ascii.sort_by_key(|&(start, ..)| start);
+        in_paragraphs.sort_by_key(|&(start, ..)| start);
+        placed.sort_by_key(|&(start, ..)| start);
+        if in_paragraphs.is_empty() && other.iter().all(|r| r.2.is_none()) {
+            other.clear();
+        }
         Self {
-            runs,
-            paragraphs,
-            empty,
+            names,
+            other,
+            paragraphs: in_paragraphs,
+            ascii,
+            placed,
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.empty
+        self.other.is_empty()
+            && self.paragraphs.is_empty()
+            && self.ascii.is_empty()
+            && self.placed.is_empty()
     }
 
-    /// The symbol font of the run that covers `cp`, if any.
-    fn font_at(&self, cp: u32) -> Option<SymbolFont> {
-        let after = self.runs.partition_point(|&(start, ..)| start <= cp);
-        if let Some(&(_, end, font)) = after.checked_sub(1).and_then(|i| self.runs.get(i)) {
-            if cp < end {
-                return font;
+    /// The symbol font of a character at `cp` that is outside U+0020..U+007F.
+    fn font_at(&self, cp: u32) -> Option<u16> {
+        if let Some(&(_, _, font)) = covering(&self.other, cp, |r| (r.0, r.1)) {
+            return font;
+        }
+        covering(&self.paragraphs, cp, |r| (r.0, r.1)).map(|r| r.2)
+    }
+
+    /// What the character `code` at `cp` reads as, and the name of its font,
+    /// when it is in a symbol font or stands for a placed symbol; `None` when
+    /// it is itself. `code` is the UTF-16 unit, or the byte of 8-bit text.
+    ///
+    /// The codes a symbol font has no picture for read as the space they are:
+    /// 0x20 as U+0020, and a typed no-break space or soft hyphen as itself.
+    pub(crate) fn symbol_at(&self, cp: u32, code: u16) -> Option<(char, Option<&Arc<str>>)> {
+        let name = |font: u16| self.names.get(usize::from(font));
+        if code == 0x28 {
+            if let Some(&(_, _, font, code)) = covering(&self.placed, cp, |r| (r.0, r.1)) {
+                return placed_symbol(code, name(font));
             }
         }
-        let after = self.paragraphs.partition_point(|&(start, ..)| start <= cp);
-        let &(_, end, font) = self.paragraphs.get(after.checked_sub(1)?)?;
-        (cp < end).then_some(font)
-    }
-
-    /// The font's character for the UTF-16 unit `unit` at `cp`: only a unit in
-    /// the private-use range `U+F020..=U+F0FF`, in a symbol-font run, that the
-    /// font has a character for.
-    pub(crate) fn map_unit(&self, cp: u32, unit: u16) -> Option<char> {
-        if !(0xF020..=0xF0FF).contains(&unit) {
-            return None;
+        let font = match code {
+            0xA0 | 0xAD => None,
+            0x21..=0x7F => covering(&self.ascii, cp, |r| (r.0, r.1)).map(|r| r.2),
+            0x80..=0xFF | 0xF020..=0xF0FF => self.font_at(cp),
+            _ => None,
+        }?;
+        if code == 0xF020 {
+            return Some((' ', None));
         }
-        char_for(self.font_at(cp)?, (unit - 0xF000) as u8)
+        Some((private_use(code as u8), name(font)))
+    }
+}
+
+/// The run of `runs`, sorted by start, that covers `cp`.
+fn covering<T>(runs: &[T], cp: u32, range: impl Fn(&T) -> (u32, u32)) -> Option<&T> {
+    let after = runs.partition_point(|r| range(r).0 <= cp);
+    let run = runs.get(after.checked_sub(1)?)?;
+    (cp < range(run).1).then_some(run)
+}
+
+/// `U+F000` plus a symbol font's code.
+fn private_use(code: u8) -> char {
+    char::from_u32(0xF000 + u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// A `CSymbolOperand` ([MS-DOC] §2.9.47) as text: `xchar` is the character's
+/// code in the font, with or without the `U+F000`; in a font that is no
+/// symbol font it is the character itself. `None` when it is no character
+/// that text can hold (a control character, half a surrogate pair).
+fn placed_symbol(xchar: u16, font: Option<&Arc<str>>) -> Option<(char, Option<&Arc<str>>)> {
+    let in_symbol_font = font.is_some_and(|name| is_symbol_font(name));
+    match xchar {
+        0x20 | 0xF020 => Some((' ', None)),
+        0x21..=0xFF if in_symbol_font => Some((private_use(xchar as u8), font)),
+        _ => char::from_u32(u32::from(xchar))
+            .filter(|c| !c.is_control())
+            .map(|c| (c, font)),
     }
 }
 
 /// Append the text of UTF-16 `units`, the first at character position
-/// `first_cp`, with the symbol-font characters replaced.
-pub(crate) fn push_utf16(out: &mut String, units: &[u16], first_cp: u32, symbols: &SymbolRuns) {
+/// `first_cp`, with the symbols as [`SymbolRuns::symbol_at`] gives them, and
+/// the position and font name of each to `fonts`.
+pub(crate) fn push_utf16(
+    out: &mut String,
+    units: &[u16],
+    first_cp: u32,
+    symbols: &SymbolRuns,
+    fonts: &mut Vec<(u32, Arc<str>)>,
+) {
     if symbols.is_empty() {
         out.push_str(&String::from_utf16_lossy(units));
         return;
     }
     let mut from = 0;
     for (i, &unit) in units.iter().enumerate() {
-        if let Some(c) = symbols.map_unit(first_cp.wrapping_add(i as u32), unit) {
+        let cp = first_cp.wrapping_add(i as u32);
+        if let Some((c, font)) = symbols.symbol_at(cp, unit) {
             out.push_str(&String::from_utf16_lossy(&units[from..i]));
             out.push(c);
             from = i + 1;
+            fonts.extend(font.map(|name| (cp, Arc::clone(name))));
         }
     }
     out.push_str(&String::from_utf16_lossy(&units[from..]));
@@ -216,8 +312,8 @@ pub(crate) fn push_utf16(out: &mut String, units: &[u16], first_cp: u32, symbols
 
 #[cfg(test)]
 mod tests {
+    use super::super::sprm::RareChpProps;
     use super::*;
-    use SymbolFont::*;
 
     /// An `SttbfFfn` holding fonts named `names`.
     fn sttbf(names: &[&str]) -> Vec<u8> {
@@ -234,26 +330,32 @@ mod tests {
         out
     }
 
+    fn names_of(table: &[u8], fc: u32, lcb: u32) -> Vec<String> {
+        parse_font_names(table, fc, lcb)
+            .iter()
+            .map(|n| n.to_string())
+            .collect()
+    }
+
+    fn names(names: &[&str]) -> Vec<Arc<str>> {
+        names.iter().map(|&n| Arc::from(n)).collect()
+    }
+
     #[test]
     fn test_font_names_are_read_from_the_table() {
-        let table = sttbf(&[
-            "Times New Roman",
-            "Symbol",
-            "Wingdings 2",
-            "Webdings",
-            "SYMBOL",
-        ]);
-        let fonts = parse_symbol_fonts(&table, 0, table.len() as u32);
-        assert_eq!(
-            fonts,
-            vec![
-                None,
-                Some(Symbol),
-                Some(Wingdings2),
-                Some(Webdings),
-                Some(Symbol)
-            ]
-        );
+        let fonts = ["Times New Roman", "Symbol", "Wingdings 2", "WEBDINGS"];
+        let table = sttbf(&fonts);
+        assert_eq!(names_of(&table, 0, table.len() as u32), fonts);
+    }
+
+    #[test]
+    fn test_the_symbol_fonts_are_those_forms_draw_boxes_with() {
+        for name in ["Wingdings", "Wingdings 2", "WINGDINGS2", "Webdings"] {
+            assert!(is_symbol_font(name), "{name}");
+        }
+        for name in ["Symbol", "Wingdings 3", "Arial", ""] {
+            assert!(!is_symbol_font(name), "{name}");
+        }
     }
 
     #[test]
@@ -262,23 +364,23 @@ mod tests {
         let at = table.len() as u32;
         table.extend(sttbf(&["Symbol", "Wingdings"]));
         let size = (table.len() - 10) as u32;
-        assert_eq!(parse_symbol_fonts(&table, at, size), vec![Some(Symbol), Some(Wingdings)]);
+        assert_eq!(names_of(&table, at, size), ["Symbol", "Wingdings"]);
         // A size that ends inside the second entry gives the first only.
-        assert_eq!(parse_symbol_fonts(&table, at, size - 6), vec![Some(Symbol)]);
+        assert_eq!(names_of(&table, at, size - 6), ["Symbol"]);
     }
 
     #[test]
     fn test_a_damaged_table_gives_a_short_list_not_an_error() {
-        assert!(parse_symbol_fonts(&[], 0, 100).is_empty());
-        assert!(parse_symbol_fonts(&[1, 2, 3], 0, 3).is_empty());
-        assert!(parse_symbol_fonts(&sttbf(&["Symbol"]), 500, 20).is_empty());
+        assert!(parse_font_names(&[], 0, 100).is_empty());
+        assert!(parse_font_names(&[1, 2, 3], 0, 3).is_empty());
+        assert!(parse_font_names(&sttbf(&["Symbol"]), 500, 20).is_empty());
         // cData claims 30,000 fonts over a table that holds one.
         let mut table = sttbf(&["Symbol"]);
         table[0..2].copy_from_slice(&30_000u16.to_le_bytes());
-        assert_eq!(parse_symbol_fonts(&table, 0, table.len() as u32), vec![Some(Symbol)]);
+        assert_eq!(names_of(&table, 0, table.len() as u32), ["Symbol"]);
         // An entry too short to hold the fixed part has no name.
         let short = [1u8, 0, 0, 0, 3, 1, 2, 3];
-        assert_eq!(parse_symbol_fonts(&short, 0, short.len() as u32), vec![None]);
+        assert_eq!(names_of(&short, 0, short.len() as u32), [""]);
     }
 
     /// A font table whose offset lies within the last bytes of the stream leaves
@@ -288,12 +390,12 @@ mod tests {
         let table = vec![0x55u8; 10];
         for fc in 0..=12u32 {
             for lcb in [0u32, 1, 3, 4, 5, 100, u32::MAX] {
-                let _ = parse_symbol_fonts(&table, fc, lcb);
+                let _ = parse_font_names(&table, fc, lcb);
             }
         }
-        assert!(parse_symbol_fonts(&table, 8, 100).is_empty());
-        assert!(parse_symbol_fonts(&table, 9, 4).is_empty());
-        assert!(parse_symbol_fonts(&table, u32::MAX, u32::MAX).is_empty());
+        assert!(parse_font_names(&table, 8, 100).is_empty());
+        assert!(parse_font_names(&table, 9, 4).is_empty());
+        assert!(parse_font_names(&table, u32::MAX, u32::MAX).is_empty());
     }
 
     fn props(ftc: Option<u16>) -> ChpProps {
@@ -303,9 +405,32 @@ mod tests {
         }
     }
 
+    fn ascii(ftc: u16) -> ChpProps {
+        ChpProps {
+            ftc_ascii: Some(ftc),
+            ..ChpProps::default()
+        }
+    }
+
+    fn placing(font: u16, code: u16) -> ChpProps {
+        ChpProps {
+            rare: Some(Box::new(RareChpProps {
+                symbol: Some((font, code)),
+                ..RareChpProps::default()
+            })),
+            ..ChpProps::default()
+        }
+    }
+
+    /// [`SymbolRuns::symbol_at`] with the name as a `&str`.
+    fn at(symbols: &SymbolRuns, cp: u32, code: u16) -> Option<(char, Option<&str>)> {
+        symbols
+            .symbol_at(cp, code)
+            .map(|(c, font)| (c, font.map(|n| &**n)))
+    }
+
     #[test]
     fn test_runs_in_symbol_fonts_are_found_by_character_position() {
-        let fonts = [None, Some(Symbol), Some(Wingdings)];
         let runs = [
             (0, 5, props(Some(1))),
             (5, 8, props(Some(0))),
@@ -313,37 +438,95 @@ mod tests {
             (12, 20, props(None)),
             (20, 25, props(Some(7))), // past the font table
         ];
-        let symbols = SymbolRuns::from_runs(&runs, &fonts, &[], &[]);
-        assert_eq!(symbols.font_at(0), Some(Symbol));
-        assert_eq!(symbols.font_at(4), Some(Symbol));
-        assert_eq!(symbols.font_at(5), None);
-        assert_eq!(symbols.font_at(8), Some(Wingdings));
-        assert_eq!(symbols.font_at(11), Some(Wingdings));
-        assert_eq!(symbols.font_at(12), None);
-        assert_eq!(symbols.font_at(22), None);
-        assert!(SymbolRuns::from_runs(&runs, &[None, None], &[], &[]).is_empty());
+        let fonts = names(&["Arial", "Webdings", "Wingdings"]);
+        let symbols = SymbolRuns::from_runs(&runs, fonts, &[], &[]);
+        for (cp, font) in [
+            (0, Some(1)),
+            (4, Some(1)),
+            (5, None),
+            (8, Some(2)),
+            (11, Some(2)),
+            (12, None),
+            (22, None),
+        ] {
+            assert_eq!(symbols.font_at(cp), font, "{cp}");
+        }
+        let plain = SymbolRuns::from_runs(&runs, names(&["Arial", "Symbol"]), &[], &[]);
+        assert!(plain.is_empty());
+    }
+
+    /// The private-use characters and the plain codes of a symbol font read
+    /// the same, the font of each range from its own index.
+    #[test]
+    fn test_private_use_and_plain_codes_read_alike() {
+        let fonts = names(&["Arial", "Wingdings", "Wingdings 2"]);
+        let both = ChpProps {
+            ftc_other: Some(1),
+            ..ascii(2)
+        };
+        let symbols = SymbolRuns::from_runs(&[(0, 4, both), (4, 8, ascii(0))], fonts, &[], &[]);
+        let box_ = ('\u{F0A8}', Some("Wingdings"));
+        assert_eq!(at(&symbols, 1, 0xF0A8), Some(box_));
+        assert_eq!(at(&symbols, 1, 0x00A8), Some(box_));
+        assert_eq!(at(&symbols, 1, 0x0052), Some(('\u{F052}', Some("Wingdings 2"))));
+        // Spaces, controls and characters no font's code stands for.
+        assert_eq!(at(&symbols, 1, 0xF020), Some((' ', None)));
+        for code in [
+            0x20, 0x0D, 0x07, 0x13, 0xA0, 0xAD, 0x25A1, 0x4E00, 0xF100, 0xF01F,
+        ] {
+            assert_eq!(at(&symbols, 1, code), None, "{code:#x}");
+        }
+        // A run in another font, and past every run.
+        for cp in [5, 9] {
+            for code in [0x52, 0xA8, 0xF0A8] {
+                assert_eq!(at(&symbols, cp, code), None, "{cp} {code:#x}");
+            }
+        }
     }
 
     #[test]
-    fn test_only_private_use_units_in_a_symbol_run_are_mapped() {
-        let symbols = SymbolRuns::from_runs(&[(0, 4, props(Some(0)))], &[Some(Symbol)], &[], &[]);
-        assert_eq!(symbols.map_unit(1, 0xF06D), Some('\u{3bc}'));
-        assert_eq!(symbols.map_unit(1, 0x006D), None); // not private-use
-        assert_eq!(symbols.map_unit(1, 0xF0FF), None); // no character for it
-        assert_eq!(symbols.map_unit(9, 0xF06D), None); // outside the run
-    }
-
-    #[test]
-    fn test_utf16_text_is_rewritten_around_the_mapped_units() {
+    fn test_a_placed_symbol_stands_for_the_parenthesis_of_its_run() {
+        let runs = [
+            (0, 1, placing(1, 0xF0A8)),
+            (1, 2, placing(1, 0x00A8)),
+            (2, 3, placing(0, 0x25A1)),
+            (3, 4, placing(2, 0xF0B7)),
+            (4, 5, placing(9, 0xF0A8)),
+            (5, 6, placing(1, 0xF020)),
+            (6, 7, placing(1, 0xD800)),
+            (7, 8, placing(1, 0x0007)),
+        ];
         let symbols =
-            SymbolRuns::from_runs(&[(10, 12, props(Some(0)))], &[Some(Wingdings)], &[], &[]);
-        let mut out = String::new();
-        // "a", Wingdings clock (non-BMP), "b" -- the clock is at cp 11.
-        push_utf16(&mut out, &[0x61, 0x61, 0xF0B7, 0x62], 9, &symbols);
-        assert_eq!(out, "aa\u{1F550}b");
-        let mut plain = String::new();
-        push_utf16(&mut plain, &[0xD83D, 0xDE00, 0xF0B7], 0, &SymbolRuns::none());
+            SymbolRuns::from_runs(&runs, names(&["Arial", "Wingdings", "Symbol"]), &[], &[]);
+        let expected = [
+            Some(('\u{F0A8}', Some("Wingdings"))),
+            Some(('\u{F0A8}', Some("Wingdings"))),
+            Some(('\u{25A1}', Some("Arial"))),
+            Some(('\u{F0B7}', Some("Symbol"))),
+            Some(('\u{F0A8}', None)), // past the font table
+            Some((' ', None)),
+            None, // half a surrogate pair
+            None, // a control character
+        ];
+        for (cp, symbol) in expected.into_iter().enumerate() {
+            assert_eq!(at(&symbols, cp as u32, 0x28), symbol, "{cp}");
+        }
+        assert_eq!(at(&symbols, 0, 0x29), None); // not the placeholder
+        assert_eq!(at(&symbols, 8, 0x28), None); // a parenthesis of its own
+    }
+
+    #[test]
+    fn test_utf16_text_is_rewritten_around_the_symbols() {
+        let symbols =
+            SymbolRuns::from_runs(&[(10, 12, props(Some(0)))], names(&["Wingdings"]), &[], &[]);
+        let (mut out, mut fonts) = (String::new(), Vec::new());
+        push_utf16(&mut out, &[0x61, 0x61, 0xF0B7, 0x62], 9, &symbols, &mut fonts);
+        assert_eq!(out, "aa\u{F0B7}b");
+        assert_eq!(fonts, [(11, Arc::from("Wingdings"))]);
+        let (mut plain, mut none) = (String::new(), Vec::new());
+        push_utf16(&mut plain, &[0xD83D, 0xDE00, 0xF0B7], 0, &SymbolRuns::none(), &mut none);
         assert_eq!(plain, "\u{1F600}\u{F0B7}"); // a surrogate pair and an untouched unit
+        assert!(none.is_empty());
     }
 
     fn style(base: Option<u16>, ftc: Option<u16>) -> StyleDef {
@@ -356,8 +539,7 @@ mod tests {
 
     #[test]
     fn test_a_paragraph_style_font_reaches_runs_that_state_none() {
-        let fonts = [None, Some(Symbol)];
-        // istd 1 sets font 1 (Symbol); istd 2 is based on it; istd 0 sets none.
+        // istd 1 sets font 1 (Webdings); istd 2 is based on it; istd 0 sets none.
         let styles = [
             style(None, None),
             style(None, Some(1)),
@@ -368,17 +550,17 @@ mod tests {
             (0, 4, props(None)),
             (4, 6, props(Some(0))), // a run of its own, in no symbol font
         ];
-        let symbols = SymbolRuns::from_runs(&runs, &fonts, &styles, &paragraphs);
-        assert_eq!(symbols.font_at(2), Some(Symbol), "inherited through the base");
+        let symbols =
+            SymbolRuns::from_runs(&runs, names(&["Arial", "Webdings"]), &styles, &paragraphs);
+        assert_eq!(symbols.font_at(2), Some(1), "inherited through the base");
         assert_eq!(symbols.font_at(5), None, "the run's own font wins");
-        assert_eq!(symbols.font_at(8), Some(Symbol));
+        assert_eq!(symbols.font_at(8), Some(1));
         assert_eq!(symbols.font_at(12), None, "a paragraph whose style names no font");
         assert!(!symbols.is_empty());
     }
 
     #[test]
     fn test_a_character_style_font_wins_over_the_paragraph_style() {
-        let fonts = [None, Some(Symbol), Some(Wingdings)];
         let styles = [
             style(None, None),
             style(None, Some(1)),
@@ -392,16 +574,16 @@ mod tests {
                 ..ChpProps::default()
             },
         )];
-        let symbols = SymbolRuns::from_runs(&runs, &fonts, &styles, &[(0, 10, 1)]);
-        assert_eq!(symbols.font_at(1), Some(Wingdings));
-        assert_eq!(symbols.font_at(6), Some(Symbol));
+        let fonts = names(&["Arial", "Webdings", "Wingdings"]);
+        let symbols = SymbolRuns::from_runs(&runs, fonts, &styles, &[(0, 10, 1)]);
+        assert_eq!(symbols.font_at(1), Some(2));
+        assert_eq!(symbols.font_at(6), Some(1));
     }
 
     #[test]
     fn test_a_cyclic_style_chain_gives_no_font() {
-        let fonts = [Some(Symbol)];
         let styles = [style(Some(1), None), style(Some(0), None)];
-        let symbols = SymbolRuns::from_runs(&[], &fonts, &styles, &[(0, 10, 0)]);
+        let symbols = SymbolRuns::from_runs(&[], names(&["Webdings"]), &styles, &[(0, 10, 0)]);
         assert!(symbols.is_empty());
     }
 
