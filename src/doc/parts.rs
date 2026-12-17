@@ -668,6 +668,9 @@ fn inline(data: &[u8], at: usize, end: usize) -> Option<Inline> {
         return Some(out);
     }
     if mm == 0x66 {
+        if art >= end {
+            return None;
+        }
         art += 1 + usize::from(*data.get(art)?);
     }
     for (i, r) in records(data, art, end).enumerate() {
@@ -991,7 +994,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
             .zip(cps.windows(2))
             .enumerate()
         {
-            if text[1] > len {
+            if text[1] > len || mark >= fib.text_len {
                 continue;
             }
             let auto = u16_at(table, entries + 2 * k).unwrap_or(0) != 0;

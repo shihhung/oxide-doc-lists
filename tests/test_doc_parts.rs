@@ -524,6 +524,20 @@ fn test_story_bounds_past_their_story_are_left_out() {
     assert!(doc.parts().headers.is_empty());
     assert!(doc.parts().notes.is_empty());
     assert!(!doc.parts().text_boxes.is_empty());
+    // A footnote whose mark is past the main text is left out; the other
+    // notes stay.
+    let mut sample = parts_sample();
+    let past = sample.size(0) + 5;
+    let marks = [sample.cp(0, "\u{2}"), past, sample.size(0)];
+    sample.tables[0].1 = plc(&marks, &[vec![1, 0], vec![0, 0]]);
+    let doc = open(sample.build());
+    let notes: Vec<_> = doc
+        .parts()
+        .notes
+        .iter()
+        .map(|n| (n.endnote, n.auto))
+        .collect();
+    assert_eq!(notes, [(false, true), (true, true)]);
 }
 
 /// A store entry or a shape record too short for its fixed fields is no
