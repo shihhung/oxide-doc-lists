@@ -30,6 +30,28 @@ fn texts(doc: &DocDocument, paragraphs: &std::ops::Range<usize>) -> Vec<String> 
         .collect()
 }
 
+/// The text each field's place points at, as long as its result.
+fn results(
+    doc: &DocDocument,
+    fields: &[(String, String)],
+    places: &[Option<(usize, usize)>],
+) -> Vec<String> {
+    let stories = doc.story_paragraph_list_info();
+    fields
+        .iter()
+        .zip(places)
+        .map(|((_, result), place)| {
+            let (paragraph, at) = place.unwrap();
+            stories[paragraph]
+                .text
+                .chars()
+                .skip(at)
+                .take(result.chars().count())
+                .collect()
+        })
+        .collect()
+}
+
 /// The text before a place in the main text, and its paragraph.
 fn before(doc: &DocDocument, (paragraph, chars): (usize, usize)) -> (usize, String) {
     let text = &doc.paragraph_list_info()[paragraph].text;
@@ -54,6 +76,7 @@ fn test_text_boxes_have_their_paragraphs_and_the_place_of_their_shape() {
     // The header's: in the first page's header, and only a page number.
     assert!(boxes[2].header);
     assert_eq!(boxes[2].fields, [("PAGE".to_string(), "7".to_string())]);
+    assert_eq!(results(&doc, &boxes[2].fields, &boxes[2].field_places), ["7"]);
     let place = boxes[2].anchor.unwrap();
     assert!(place.header);
     assert_eq!((place.paragraph, place.header_story), (None, Some((0, 4))));
@@ -235,7 +258,11 @@ fn test_headers_say_which_word_shows() {
         let part = |h: &office_oxide::doc::HeaderPart| {
             (h.section, h.story, h.used, texts(&doc, &h.paragraphs).concat())
         };
-        assert_eq!(doc.parts().headers[0].fields, [("PAGE".to_string(), "3".to_string())]);
+        let first = &doc.parts().headers[0];
+        assert_eq!(first.fields, [("PAGE".to_string(), "3".to_string())]);
+        // The result is where the paragraph's text has it: after "Page ".
+        assert_eq!(first.field_places, [Some((first.paragraphs.start, 5))]);
+        assert_eq!(results(&doc, &first.fields, &first.field_places), ["3"]);
         doc.parts().headers.iter().map(part).collect::<Vec<_>>()
     };
     let expected = |first: bool, even: bool| {
@@ -313,6 +340,10 @@ fn read_all(bytes: Vec<u8>) {
     }
     for h in &parts.headers {
         assert!(h.section < parts.sections);
+        assert_eq!(h.field_places.len(), h.fields.len());
+        for (paragraph, at) in h.field_places.iter().flatten() {
+            assert!(*at <= stories[*paragraph].text.chars().count());
+        }
         let _ = doc.story_elements(h.paragraphs.clone());
     }
 }

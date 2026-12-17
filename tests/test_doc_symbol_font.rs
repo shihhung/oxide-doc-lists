@@ -166,20 +166,31 @@ fn test_neighbouring_symbols_are_spans_of_their_own() {
     assert_eq!(named(&spans), [symbol, symbol, symbol, (" and more.", None)]);
 }
 
-/// Text in an ordinary font is untouched, whatever its characters, and a
-/// symbol font's name on a run says nothing of the range it is not for.
+/// Text in an ordinary font keeps its characters, whatever they are, and a
+/// symbol font's name on a run says nothing of the range it is not for. A
+/// private-use character whose font is known is a span of its own with the
+/// font's name: the caller tells from the font what is shown (an ordinary font
+/// may draw its missing-glyph box). Here only a run's own font says it: the
+/// document has no style sheet, so no default font.
 #[test]
 fn test_text_outside_a_symbol_font_is_untouched() {
     let _defaults = default_limits();
     let text = "R( \u{F0A8}\u{FE}\u{25A1} and more.";
-    for runs in [
-        vec![(6, ascii_font(0))],
-        vec![(6, other_font(0))],
-        vec![(2, other_font(1))],                  // the first two are ASCII
-        vec![(3, Vec::new()), (2, ascii_font(1))], // the next two are not
+    let named_in = |font| {
+        vec![
+            ("R( ", None),
+            ("\u{F0A8}", Some(font)),
+            ("\u{FE}\u{25A1} and more.", None),
+        ]
+    };
+    for (runs, expected) in [
+        (vec![(6, ascii_font(0))], vec![(text, None)]),
+        (vec![(6, other_font(0))], named_in("Arial")),
+        (vec![(2, other_font(1))], vec![(text, None)]), // the first two are ASCII
+        (vec![(3, Vec::new()), (2, ascii_font(1))], vec![(text, None)]), // the next two are not
     ] {
         let doc = doc_with_runs(text, &runs);
-        assert_eq!(named(&spans(&doc)), [(text, None)], "{runs:?}");
+        assert_eq!(named(&spans(&doc)), expected, "{runs:?}");
     }
 }
 
@@ -293,8 +304,15 @@ fn test_a_paragraph_style_in_a_symbol_font_reaches_runs_that_state_no_font() {
         ("\u{F06D}", Some("Webdings")),
         ("M", None),
     ];
-    // Normal names no symbol font; a style based on a symbol style inherits its.
-    assert_eq!(named(&spans), [&[("\u{F0FC}\u{F06D}M", None)][..], &web, &web].concat());
+    // Normal names no font: its private-use characters are in the document's
+    // default, the first of the font table; a style based on a symbol style
+    // inherits its.
+    let normal = [
+        ("\u{F0FC}", Some("Times New Roman")),
+        ("\u{F06D}", Some("Times New Roman")),
+        ("M", None),
+    ];
+    assert_eq!(named(&spans), [&normal[..], &web, &web].concat());
 }
 
 #[test]
@@ -303,7 +321,7 @@ fn test_a_run_font_or_character_style_beats_the_paragraph_style() {
     let rest = [("\u{F06D}", Some("Webdings")), ("M", None)];
     // The first character's own font is Times New Roman (index 0).
     let own = styled_doc(&[1], other_font(0));
-    assert_eq!(named(&own), [&[("\u{F0FC}", None)][..], &rest].concat());
+    assert_eq!(named(&own), [&[("\u{F0FC}", Some("Times New Roman"))][..], &rest].concat());
     // The first character applies the Wingdings character style (istd 3).
     let character_style = styled_doc(&[1], vec![0x30, 0x4A, 0x03, 0x00]);
     assert_eq!(

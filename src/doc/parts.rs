@@ -62,6 +62,11 @@ pub struct TextBoxPart {
     /// Its fields: the instruction, and the result stored in the file (for a
     /// `PAGE` field, the number at the last save).
     pub fields: Vec<(String, String)>,
+    /// Where each of `fields`' results starts: the paragraph, by its index in
+    /// [`DocDocument::story_paragraph_list_info`](super::DocDocument::story_paragraph_list_info),
+    /// and how many characters of its text come before the result. `None` for
+    /// a field with no result.
+    pub field_places: Vec<Option<(usize, usize)>>,
 }
 
 /// How a picture or shape sits in the text.
@@ -146,6 +151,8 @@ pub struct HeaderPart {
     pub paragraphs: Range<usize>,
     /// Its fields, as in [`TextBoxPart::fields`].
     pub fields: Vec<(String, String)>,
+    /// Where their results are, as in [`TextBoxPart::field_places`].
+    pub field_places: Vec<Option<(usize, usize)>>,
 }
 
 /// What a document holds beside the words of its main text.
@@ -362,19 +369,22 @@ fn outside_instructions(units: &[u16], starts: &[u32]) -> Vec<bool> {
         .collect()
 }
 
-/// For each CP of the main text, how many characters of its paragraph's text
+/// For each CP up to the last of `paragraphs` (those of the main text, and
+/// those of the stories after it), how many characters of its paragraph's text
 /// come before it, as `sanitize_text` leaves the paragraph.
-fn offsets_in_paragraphs(
+fn offsets_in_paragraphs<'p>(
     units: &[u16],
-    main: &[DocParagraph],
+    paragraphs: impl Iterator<Item = &'p DocParagraph> + Clone,
     is_excluded: impl Fn(u32) -> bool,
 ) -> Vec<u32> {
     let mut out = Vec::with_capacity(
-        main.last()
+        paragraphs
+            .clone()
+            .last()
             .map_or(0, |p| p.cp_end as usize)
             .min(units.len()),
     );
-    for p in main {
+    for p in paragraphs {
         let mut fields = OpenFields::default();
         let mut count = 0;
         let mut after_high = false;
@@ -696,6 +706,45 @@ fn within(all: &[DocParagraph], from: u32, to: u32) -> Range<usize> {
     a..b.max(a)
 }
 
+/// Where the result of each outermost field of `units` starts, as [`fields`]
+/// gives the fields: the CP of its first character not excluded, `None` for a
+/// field with none. `first` is the CP of `units[0]`.
+fn field_results(units: &[u16], first: u32, is_excluded: impl Fn(u32) -> bool) -> Vec<Option<u32>> {
+    let mut out = Vec::new();
+    let (mut depth, mut in_result, mut start) = (0usize, false, None);
+    for (k, &unit) in units.iter().enumerate() {
+        let Some(cp) = u32::try_from(k).ok().and_then(|k| first.checked_add(k)) else {
+            break;
+        };
+        if is_excluded(cp) {
+            continue;
+        }
+        match unit {
+            0x13 => {
+                depth += 1;
+                if depth == 1 {
+                    in_result = false;
+                    start = None;
+                }
+            },
+            0x14 if depth == 1 => in_result = true,
+            0x15 if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(start);
+                }
+            },
+            u if depth > 0 && in_result && start.is_none() => {
+                if char::from_u32(u32::from(u)).is_some_and(|c| !c.is_control()) {
+                    start = Some(cp);
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
 /// The outermost fields of a story's raw text: instruction and stored result.
 fn fields(raw: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -810,10 +859,30 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
     let mut hdd = bounds(table, pair(word, PLCF_HDD), 0).map_or_else(Vec::new, |(cps, _)| cps);
     hdd.pop();
     let offsets = OnceCell::new();
+    let story_offsets = OnceCell::new();
+    // Where the results of the fields of the story text in [a, b) are.
+    let field_places = |a: u32, b: u32| -> Vec<Option<(usize, usize)>> {
+        let story_units = units
+            .get(a as usize..(b as usize).min(units.len()))
+            .unwrap_or_default();
+        let offsets: &Vec<u32> = story_offsets.get_or_init(|| {
+            offsets_in_paragraphs(&units, src.main.iter().chain(src.stories), is_excluded)
+        });
+        field_results(story_units, a, is_excluded)
+            .into_iter()
+            .map(|cp| {
+                let cp = cp?;
+                let paragraph = src.stories.partition_point(|p| p.cp_end <= cp);
+                (paragraph < src.stories.len())
+                    .then(|| Some((paragraph, *offsets.get(cp as usize)? as usize)))
+                    .flatten()
+            })
+            .collect()
+    };
     let place = |header: bool, cp: u32| {
         let paragraph = || {
             let offsets: &Vec<u32> =
-                offsets.get_or_init(|| offsets_in_paragraphs(&units, src.main, is_excluded));
+                offsets.get_or_init(|| offsets_in_paragraphs(&units, src.main.iter(), is_excluded));
             let offset = *offsets.get(cp as usize)?;
             Some((src.main.partition_point(|p| p.cp_end <= cp), offset as usize))
         };
@@ -908,6 +977,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
                 header: w == 1,
                 paragraphs: within(src.stories, a, b),
                 fields: fields(&raw(a, b)),
+                field_places: field_places(a, b),
             });
         }
     }
@@ -1050,6 +1120,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
                         },
                         paragraphs: within(src.stories, a, b),
                         fields: fields(&raw(a, b)),
+                        field_places: field_places(a, b),
                     });
                 }
                 if story >= 4 && title_page {

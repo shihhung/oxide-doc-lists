@@ -146,11 +146,16 @@ pub struct StyleSheet {
     /// `Metadata::warnings`: style-derived headings are unavailable (or only
     /// partly available) for this document.
     pub warnings: Vec<String>,
+    /// The document's default fonts (`Stshif.rgftcStandardChpStsh`, [MS-DOC]
+    /// §2.9.274): font-table indices for ASCII, East Asian and other text.
+    /// `None` when the sheet was rejected.
+    pub default_fonts: Option<[u16; 3]>,
 }
 
 impl StyleSheet {
     fn rejected(reason: String) -> Self {
         Self {
+            default_fonts: None,
             styles: Vec::new(),
             warnings: vec![format!(
                 "style sheet (STSH) {reason}; heading levels from paragraph styles are unavailable"
@@ -287,6 +292,9 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
     // Stshif (§2.9.274): `cstd` at 0 (u16), `cbSTDBaseInFile` at 2 (u16).
     let cstd = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
     let cb_std_base = u16::from_le_bytes([data[pos + 2], data[pos + 3]]) as usize;
+    // `rgftcStandardChpStsh` at 12, 14 and 16 of the 18-byte `Stshif`.
+    let font = |at: usize| u16::from_le_bytes([data[pos + at], data[pos + at + 1]]);
+    let default_fonts = Some([font(12), font(14), font(16)]);
     pos += cb_stshi;
 
     // `cbSTDBaseInFile` MUST be 0x000A (`StdfBase` alone) or 0x0012 (`StdfBase`
@@ -392,7 +400,11 @@ fn parse_stsh(data: &[u8]) -> StyleSheet {
              contain control characters"
         ));
     }
-    StyleSheet { styles, warnings }
+    StyleSheet {
+        styles,
+        warnings,
+        default_fonts,
+    }
 }
 
 /// A style's `istdBase` and the outline level its own paragraph properties
@@ -763,6 +775,19 @@ mod tests {
         // istd 15: user-defined (sti 0x0FFE), name carries the level.
         assert_eq!(styles[15].sti, 0x0FFE);
         assert_eq!(styles[15].name, "heading 7");
+    }
+
+    /// The default fonts are the last three numbers of `Stshif`, and a sheet
+    /// rejected has none.
+    #[test]
+    fn test_parse_stsh_reads_the_default_fonts() {
+        let mut stsh = synthetic_stsh();
+        for (i, font) in [3u16, 5, 7].into_iter().enumerate() {
+            stsh[14 + 2 * i..16 + 2 * i].copy_from_slice(&font.to_le_bytes());
+        }
+        assert_eq!(parse_stsh(&stsh).default_fonts, Some([3, 5, 7]));
+        stsh[4..6].copy_from_slice(&0x0011u16.to_le_bytes()); // cbSTDBaseInFile
+        assert_eq!(parse_stsh(&stsh).default_fonts, None);
     }
 
     /// Regression guard: an earlier revision decoded the style sheet as

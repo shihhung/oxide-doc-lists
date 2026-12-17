@@ -139,6 +139,14 @@ pub(crate) struct SymbolRuns {
     /// Runs with a `sprmCSymbol`, `(start, end, font, code)`, sorted by
     /// `start`.
     placed: Vec<(u32, u32, u16, u16)>,
+    /// For a private-use character in no symbol font, the font it is in
+    /// ([`Self::name_private_use`]): runs that state the font of the
+    /// characters outside U+0020..U+007F, paragraphs whose style does, and
+    /// the document's default. Empty, and `None`, when the text has no such
+    /// character.
+    plain_runs: Vec<(u32, u32, u16)>,
+    plain_paragraphs: Vec<(u32, u32, u16)>,
+    plain_default: Option<u16>,
 }
 
 impl SymbolRuns {
@@ -212,7 +220,43 @@ impl SymbolRuns {
             paragraphs: in_paragraphs,
             ascii,
             placed,
+            ..Self::default()
         }
+    }
+
+    /// Also give the name of the font of each private-use character
+    /// (U+F021..U+F0FF) in no symbol font: Word draws the font's own glyph
+    /// for the code, or its missing-glyph box, so the caller needs the font
+    /// to tell what is shown. The font is its run's (`sprmCRgFtc2`, or its
+    /// character style's), else its paragraph style's (`paragraphs`, `(start,
+    /// end, istd)`), else the document's default for such text
+    /// (`rgftcStandardChpStsh[2]`, `default`).
+    pub(crate) fn name_private_use(
+        mut self,
+        cp_runs: &[(u32, u32, ChpProps)],
+        styles: &[StyleDef],
+        paragraphs: &[(u32, u32, u16)],
+        default: Option<u16>,
+    ) -> Self {
+        self.plain_runs = cp_runs
+            .iter()
+            .filter(|(start, end, _)| end > start)
+            .filter_map(|(start, end, props)| {
+                let index = props
+                    .ftc_other
+                    .or_else(|| style_ftc_other(styles, props.istd_char?))?;
+                Some((*start, *end, index))
+            })
+            .collect();
+        self.plain_paragraphs = paragraphs
+            .iter()
+            .filter(|(start, end, _)| end > start)
+            .filter_map(|&(start, end, istd)| Some((start, end, style_ftc_other(styles, istd)?)))
+            .collect();
+        self.plain_runs.sort_by_key(|&(start, ..)| start);
+        self.plain_paragraphs.sort_by_key(|&(start, ..)| start);
+        self.plain_default = default;
+        self
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -220,6 +264,20 @@ impl SymbolRuns {
             && self.paragraphs.is_empty()
             && self.ascii.is_empty()
             && self.placed.is_empty()
+            && self.plain_default.is_none()
+            && self.plain_runs.is_empty()
+            && self.plain_paragraphs.is_empty()
+    }
+
+    /// The font of a private-use character at `cp` in no symbol font
+    /// ([`Self::name_private_use`]).
+    fn plain_font_at(&self, cp: u32) -> Option<u16> {
+        if let Some(&(_, _, font)) = covering(&self.plain_runs, cp, |r| (r.0, r.1)) {
+            return Some(font);
+        }
+        covering(&self.plain_paragraphs, cp, |r| (r.0, r.1))
+            .map(|r| r.2)
+            .or(self.plain_default)
     }
 
     /// The symbol font of a character at `cp` that is outside U+0020..U+007F.
@@ -248,7 +306,17 @@ impl SymbolRuns {
             0x21..=0x7F => covering(&self.ascii, cp, |r| (r.0, r.1)).map(|r| r.2),
             0x80..=0xFF | 0xF020..=0xF0FF => self.font_at(cp),
             _ => None,
-        }?;
+        };
+        let Some(font) = font else {
+            // A private-use character in another font is itself, with its
+            // font's name.
+            let named = (0xF021..=0xF0FF).contains(&code);
+            let name = named
+                .then(|| self.plain_font_at(cp))
+                .flatten()
+                .and_then(name)?;
+            return Some((char::from_u32(u32::from(code))?, Some(name)));
+        };
         if code == 0xF020 {
             return Some((' ', None));
         }
@@ -453,6 +521,58 @@ mod tests {
         }
         let plain = SymbolRuns::from_runs(&runs, names(&["Arial", "Symbol"]), &[], &[]);
         assert!(plain.is_empty());
+    }
+
+    /// A private-use character in a font that is no symbol font is itself,
+    /// with the name of its font: its run's, else its paragraph style's, else
+    /// the document's default. A symbol font's are read as before, and a
+    /// private-use space or a code outside the range has no name.
+    #[test]
+    fn test_private_use_characters_in_other_fonts_have_their_font() {
+        let fonts = names(&["Serif One", "Wingdings", "Serif Two", "Serif Three"]);
+        let runs = [
+            (0, 4, props(Some(2))),
+            (4, 8, props(None)),
+            (8, 12, props(Some(1))),
+        ];
+        let styles = vec![
+            StyleDef::default(),
+            StyleDef {
+                own_ftc_other: Some(3),
+                ..StyleDef::default()
+            },
+        ];
+        let paragraphs = [(4, 6, 1)];
+        let symbols = SymbolRuns::from_runs(&runs, fonts, &styles, &paragraphs).name_private_use(
+            &runs,
+            &styles,
+            &paragraphs,
+            Some(0),
+        );
+        assert_eq!(at(&symbols, 1, 0xF0A8), Some(('\u{f0a8}', Some("Serif Two"))));
+        assert_eq!(at(&symbols, 5, 0xF0A8), Some(('\u{f0a8}', Some("Serif Three"))));
+        assert_eq!(at(&symbols, 7, 0xF0A8), Some(('\u{f0a8}', Some("Serif One"))));
+        assert_eq!(at(&symbols, 20, 0xF06F), Some(('\u{f06f}', Some("Serif One"))));
+        assert_eq!(at(&symbols, 9, 0xF0A8), Some(('\u{f0a8}', Some("Wingdings"))));
+        assert_eq!(at(&symbols, 1, 0xF020), None);
+        assert_eq!(at(&symbols, 1, 0xA8), None);
+        assert_eq!(at(&symbols, 1, 0xE0A8), None);
+        // No default and no font stated: no name, the character itself.
+        let unnamed = SymbolRuns::from_runs(&[], names(&["Serif One"]), &[], &[]).name_private_use(
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(at(&unnamed, 1, 0xF0A8), None);
+        // A default past the font table names nothing.
+        let past = SymbolRuns::from_runs(&[], names(&["Serif One"]), &[], &[]).name_private_use(
+            &[],
+            &[],
+            &[],
+            Some(9),
+        );
+        assert_eq!(at(&past, 1, 0xF0A8), None);
     }
 
     /// The private-use characters and the plain codes of a symbol font read

@@ -1175,7 +1175,9 @@ impl DocDocument {
 /// `Macros` storage holding the `VBA` storage ([MS-OVBA] §2.2.1 project
 /// storage; Excel's equivalent root storage is `_VBA_PROJECT_CUR`).
 /// The symbols of the document (see [`super::fonts`]): nothing is computed for
-/// a document whose font table names no symbol font and whose runs place none.
+/// a document whose font table names no symbol font, whose runs place none and
+/// whose text has no private-use character. A private-use character in another
+/// font is given with its font's name too ([`SymbolRuns::name_private_use`]).
 fn symbol_runs(
     word_doc: &[u8],
     table: &[u8],
@@ -1190,30 +1192,66 @@ fn symbol_runs(
         .iter()
         .map(|r| &r.grpprl)
         .chain(pieces.iter().map(|p| &p.prm_grpprl));
-    if !symbol_fonts.contains(&true) && !grpprls.any(|g| g.windows(2).any(|w| w == SPRM_C_SYMBOL)) {
+    let private_use = !names.is_empty() && has_private_use(word_doc, pieces);
+    if !symbol_fonts.contains(&true)
+        && !grpprls.any(|g| g.windows(2).any(|w| w == SPRM_C_SYMBOL))
+        && !private_use
+    {
         return SymbolRuns::none();
     }
-    let styles = parse_style_sheet(table, fib).styles;
-    // A paragraph style can put its paragraphs in a symbol font; only then
-    // are the paragraphs' styles needed.
+    let sheet = parse_style_sheet(table, fib);
+    let styles = sheet.styles;
+    // A paragraph style can put its paragraphs in a symbol font, or give a
+    // private-use character its font; only then are the paragraphs' styles
+    // needed.
     let style_names_symbol_font = styles.iter().any(|s| {
         s.own_ftc_other
             .is_some_and(|i| symbol_fonts.get(usize::from(i)) == Some(&true))
     });
-    let paragraphs =
-        if style_names_symbol_font && fib.fc_plcf_bte_papx != 0 && fib.lcb_plcf_bte_papx != 0 {
-            let (fkp, _) =
-                parse_papx_paragraphs(word_doc, table, fib.fc_plcf_bte_papx, fib.lcb_plcf_bte_papx);
-            if runs_work_too_large(pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
-                Vec::new()
-            } else {
-                let section_ends = parse_plcf_sed_ends(table, fib.fc_plcf_sed, fib.lcb_plcf_sed);
-                paragraph_style_ranges(&fkp, pieces, word_doc, fib.lid, &section_ends)
-            }
-        } else {
+    let paragraphs = if (style_names_symbol_font || private_use)
+        && fib.fc_plcf_bte_papx != 0
+        && fib.lcb_plcf_bte_papx != 0
+    {
+        let (fkp, _) =
+            parse_papx_paragraphs(word_doc, table, fib.fc_plcf_bte_papx, fib.lcb_plcf_bte_papx);
+        if runs_work_too_large(pieces, fkp.iter().map(|r| (r.fc_start, r.fc_end))) {
             Vec::new()
-        };
-    SymbolRuns::from_runs(&resolve_chp_cp_runs(chpx_runs, pieces), names, &styles, &paragraphs)
+        } else {
+            let section_ends = parse_plcf_sed_ends(table, fib.fc_plcf_sed, fib.lcb_plcf_sed);
+            paragraph_style_ranges(&fkp, pieces, word_doc, fib.lid, &section_ends)
+        }
+    } else {
+        Vec::new()
+    };
+    let runs = resolve_chp_cp_runs(chpx_runs, pieces);
+    let symbols = SymbolRuns::from_runs(&runs, names, &styles, &paragraphs);
+    if private_use {
+        let default = sheet.default_fonts.map(|fonts| fonts[2]);
+        symbols.name_private_use(&runs, &styles, &paragraphs, default)
+    } else {
+        symbols
+    }
+}
+
+/// Whether the 16-bit text of `pieces` holds a private-use character a symbol
+/// font could draw (U+F021..U+F0FF).
+fn has_private_use(word_doc: &[u8], pieces: &[Piece]) -> bool {
+    pieces.iter().filter(|p| !p.is_compressed).any(|p| {
+        let end = super::piece_table::piece_backed_cp_end(p, word_doc.len()).min(p.cp_end);
+        let from = p.fc as usize;
+        let len = end.saturating_sub(p.cp_start) as usize;
+        word_doc
+            .get(
+                from..from
+                    .saturating_add(len.saturating_mul(2))
+                    .min(word_doc.len()),
+            )
+            .unwrap_or_default()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|b| (0xF021..=0xF0FF).contains(&u16::from_le_bytes(*b)))
+    })
 }
 
 /// When the header's version is not a Word version its language is lost: take
