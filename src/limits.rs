@@ -1348,6 +1348,8 @@ mod tests {
     /// budgets of one conversion are never the next one's.
     #[test]
     fn test_an_early_return_leaves_no_budget_for_the_next_conversion() {
+        // The early return is what this test is about.
+        #[allow(clippy::needless_bool)]
         fn conversion(fail: bool) -> bool {
             let _image = begin_image_budget();
             let _text = begin_copied_text_budget();
