@@ -399,6 +399,12 @@ pub(crate) struct InflateBudget {
     remaining: u64,
 }
 
+impl Default for InflateBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InflateBudget {
     pub(crate) fn new() -> Self {
         Self::with_limit(max_inflated_image_bytes())

@@ -146,6 +146,8 @@ pub struct DocDocument {
     story_paragraphs: Vec<DocParagraph>,
     /// Text boxes, pictures, notes, headers and footers.
     parts: DocParts,
+    /// What [`Self::picture`] may still inflate, for every call together.
+    picture_budget: std::sync::Mutex<crate::limits::InflateBudget>,
 }
 
 /// One of the subdocuments stored after the main text in a `.doc`.
@@ -711,6 +713,7 @@ impl DocDocument {
             paragraph_pages_unread,
             story_paragraphs,
             parts,
+            picture_budget: Default::default(),
         })
     }
 
@@ -817,6 +820,7 @@ impl DocDocument {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
         })
     }
 
@@ -877,6 +881,7 @@ impl DocDocument {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
         })
     }
 
@@ -1066,8 +1071,18 @@ impl DocDocument {
     /// The picture a drawing of [`Self::parts`] shows: the file's own bytes, a
     /// compressed metafile inflated. `None` when it shows none, or one that
     /// cannot be read.
+    ///
+    /// The calls on one document share one allowance of inflated bytes, as large
+    /// as the one [`Self::images`] has (a quarter of
+    /// `limits::set_max_memory_bytes`, taken when the document was opened): a
+    /// metafile that no longer fits gives `None`, and a smaller one may still
+    /// fit. Each call inflates afresh, so keep a picture that is wanted twice.
     pub fn picture(&self, drawing: &DrawingPart) -> Option<DocImage> {
-        drawing.picture(&self.data_stream)
+        let mut budget = self
+            .picture_budget
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        drawing.picture(&self.data_stream, &mut budget)
     }
 
     fn list_info(&self, paragraphs: &[DocParagraph]) -> Vec<ParagraphListInfo> {
@@ -2036,6 +2051,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2083,6 +2099,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
         };
         let ir = crate::convert_doc::doc_to_ir(&doc);
         assert!(ir.metadata.text_truncated);
@@ -2123,6 +2140,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
         };
         let text = doc.plain_text();
         assert_eq!(text, "Body\n[Embedded Equation Editor/MathType Object]\n");
@@ -2155,6 +2173,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2184,6 +2203,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2219,6 +2239,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2254,6 +2275,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2285,6 +2307,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2324,6 +2347,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2351,6 +2375,7 @@ mod tests {
             paragraph_pages_unread: UnreadFkpPages::default(),
             story_paragraphs: Vec::new(),
             parts: DocParts::default(),
+            picture_budget: Default::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),

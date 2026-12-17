@@ -165,8 +165,9 @@ pub struct DocParts {
 }
 
 impl DrawingPart {
-    /// The picture, decoded. `data` is the document's Data stream.
-    pub(super) fn picture(&self, data: &[u8]) -> Option<DocImage> {
+    /// The picture, decoded. `data` is the document's Data stream; a compressed
+    /// metafile takes what it inflates to from `budget`.
+    pub(super) fn picture(&self, data: &[u8], budget: &mut InflateBudget) -> Option<DocImage> {
         let record = match self.blip.as_ref()? {
             Blip::Data(at) => data.get(at.clone())?,
             Blip::Picf(at) => return Some(picf_picture_at(data, *at)?.0),
@@ -178,7 +179,7 @@ impl DrawingPart {
             u16_at(record, 0)? >> 4,
             RECORD_HEADER,
             record.len(),
-            &mut InflateBudget::new(),
+            budget,
             &mut BlipDiagnostics::default(),
         )
     }
@@ -225,6 +226,10 @@ const FOPT: u16 = 0xF00B;
 const SECONDARY_FOPT: u16 = 0xF121;
 const TERTIARY_FOPT: u16 = 0xF122;
 
+/// The fixed part of an `OfficeArtFBSE` ([MS-ODRAW] §2.2.32) and an
+/// `OfficeArtFSP` (§2.2.40).
+const FBSE_FIXED: usize = 36;
+const FSP_SIZE: usize = 8;
 /// Size of an OfficeArt record header ([MS-ODRAW] §2.2.1).
 const RECORD_HEADER: usize = 8;
 /// `OfficeArtFSP.fGroup` and `fOleShape` ([MS-ODRAW] §2.2.40).
@@ -451,6 +456,9 @@ fn blip_of(b: &[u8], r: Record, delay: &[u8]) -> Option<BlipAt> {
     }
     // OfficeArtFBSE ([MS-ODRAW] §2.2.32): the picture follows the 36 fixed
     // bytes and the name, or is in the delay stream.
+    if r.end - r.body < FBSE_FIXED {
+        return None;
+    }
     let inside = r.body + 36 + usize::from(*b.get(r.body + 33)?);
     if inside + RECORD_HEADER <= r.end {
         return blip(b, inside, r.end, false);
@@ -483,7 +491,7 @@ fn shape(b: &[u8], container: Record) -> Shape {
     let mut s = Shape::default();
     for r in records(b, container.body, container.end) {
         match r.ty {
-            FSP => {
+            FSP if r.end - r.body >= FSP_SIZE => {
                 s.shape_type = r.instance;
                 s.spid = u32_at(b, r.body).unwrap_or(0);
                 s.flags = u32_at(b, r.body + 4).unwrap_or(0);
@@ -605,7 +613,8 @@ fn drawings(word: &[u8], table: &[u8]) -> Drawings {
 }
 
 /// Copies the store's pictures that drawings show, each once, and no more bytes
-/// than the streams they are in.
+/// than the streams they are in or the picture bytes a document may hold
+/// (`limits::max_image_bytes`).
 struct Kept<'a> {
     word: &'a [u8],
     table: &'a [u8],
@@ -644,6 +653,10 @@ struct Inline {
 
 /// Read the one at `at`, whose bytes end by `end`.
 fn inline(data: &[u8], at: usize, end: usize) -> Option<Inline> {
+    // The PICF header up to its mfp.mm ([MS-DOC] §2.9.190).
+    if end < at.checked_add(8)? {
+        return None;
+    }
     let mut out = Inline::default();
     let mut art = at + usize::from(u16_at(data, at + 4)?);
     let mm = u16_at(data, at + 6)?;
@@ -821,7 +834,10 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
         table,
         store: &store,
         copies: HashMap::new(),
-        left: word.len().saturating_add(table.len()),
+        left: word
+            .len()
+            .saturating_add(table.len())
+            .min(crate::limits::max_image_bytes()),
     };
 
     // The main text's and the header document's anchors (Spa, [MS-DOC]
@@ -961,9 +977,9 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
     }
     out.drawings.sort_by_key(|d| (d.place.header, d.place.cp));
 
-    for (endnote, refs, texts, base) in [
-        (false, PLCFFND_REF, PLCFFND_TXT, starts[1]),
-        (true, PLCFEND_REF, PLCFEND_TXT, starts[4]),
+    for (endnote, refs, texts, base, len) in [
+        (false, PLCFFND_REF, PLCFFND_TXT, starts[1], fib.footnote_len),
+        (true, PLCFEND_REF, PLCFEND_TXT, starts[4], fib.endnote_len),
     ] {
         let (Some((marks, entries)), Some((cps, _))) =
             (plc(table, pair(word, refs), 2), bounds(table, pair(word, texts), 0))
@@ -975,6 +991,9 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
             .zip(cps.windows(2))
             .enumerate()
         {
+            if text[1] > len {
+                continue;
+            }
             let auto = u16_at(table, entries + 2 * k).unwrap_or(0) != 0;
             let typed = || {
                 let end = mark.saturating_add(1);
@@ -1005,20 +1024,16 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
         let title_pages = title_pages(word, table, out.sections, seds);
         // For each story, the part that states it last.
         let mut stated: [Option<usize>; 6] = [None; 6];
-        for (section, stories) in hdd
-            .get(6..)
-            .unwrap_or_default()
-            .windows(7)
-            .step_by(6)
-            .enumerate()
-        {
-            if section == out.sections {
-                break;
-            }
+        // A section past the end of PlcfHdd states no story: it shows the ones
+        // before it.
+        for (section, &title_page) in title_pages.iter().enumerate() {
             for story in 0..6 {
-                let (a, b) = (stories[story], stories[story + 1]);
+                let at = 6 + section * 6 + story;
                 // A story ends with a mark of its own, after its text's.
-                if b > a {
+                if let (Some(&a), Some(&b)) = (hdd.get(at), hdd.get(at + 1))
+                    && b > a
+                    && b <= fib.header_len
+                {
                     stated[story] = Some(out.headers.len());
                     let a = starts[HEADERS].saturating_add(a);
                     let b = starts[HEADERS].saturating_add(b - 1);
@@ -1034,7 +1049,7 @@ pub(super) fn read(src: &Source<'_>) -> DocParts {
                         fields: fields(&raw(a, b)),
                     });
                 }
-                if story >= 4 && title_pages[section] {
+                if story >= 4 && title_page {
                     if let Some(i) = stated[story] {
                         out.headers[i].used = true;
                     }

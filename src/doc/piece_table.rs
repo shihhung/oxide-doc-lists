@@ -832,7 +832,7 @@ pub(super) fn enclosed_character(instruction: &str) -> Option<String> {
             c.to_digit(10)
                 .or_else(|| ('０'..='９').contains(&c).then(|| c as u32 - '０' as u32))
         })
-        .try_fold(0u32, |n, d| Some(n.checked_mul(10)? + d?));
+        .try_fold(0u32, |n, d| n.checked_mul(10)?.checked_add(d?));
     match number {
         Some(n @ 1..=20) if circle => char::from_u32(0x245F + n).map(String::from),
         _ => Some(inside.to_string()),
@@ -1014,6 +1014,8 @@ mod tests {
             ("eq \\O \\AC(◯,\\s\\up 1(3))", Some("③")),
             ("eq \\o\\ac(１２,○)", Some("⑫")),
             ("eq \\o\\ac(○,21)", Some("21")),
+            ("eq \\o\\ac(○,4294967297)", Some("4294967297")),
+            ("eq \\o\\ac(○,99999999999999999999)", Some("99999999999999999999")),
             ("eq \\o\\ac(○,0)", Some("0")),
             ("eq \\o\\ac(○,A)", Some("A")),
             ("eq \\o\\ac(□,印)", Some("印")),

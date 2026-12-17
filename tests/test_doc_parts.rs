@@ -470,3 +470,258 @@ fn test_enclosed_characters_are_read() {
     );
     assert!(ir.is_ok());
 }
+
+/// A section set to a different first page that states no header of its own
+/// shows the first-page header of the section before, even where the list of
+/// header stories ends before it.
+#[test]
+fn test_a_later_section_shows_the_first_page_header_it_inherits() {
+    let _defaults = default_limits();
+    let used = |title_page: u8| {
+        let mut doc = PartsDoc::default();
+        doc.stories[0] = vec![para("one"), para("two")];
+        doc.stories[2] = vec![para("First"), para(""), para("")];
+        let sed = |sepx: u32| [&[0; 2][..], &sepx.to_le_bytes(), &[0; 6]].concat();
+        let split = doc.cp(0, "two");
+        // Six separators, then the first section's stories: only the
+        // first-page header has text.
+        let mut hdd = vec![0; 11];
+        hdd.extend([7, 7, 8]);
+        doc.tables = vec![
+            (6, plc(&[0, split, doc.size(0)], &[sed(u32::MAX), sed(0x3A0)])),
+            (11, plc(&hdd, &[])),
+        ];
+        doc.word = vec![(0x3A0, vec![3, 0, 0x0A, 0x30, title_page])];
+        let doc = open(doc.build());
+        assert_eq!(doc.parts().sections, 2);
+        let headers = &doc.parts().headers;
+        assert_eq!(headers.len(), 1);
+        assert_eq!((headers[0].section, headers[0].story), (0, 4));
+        assert_eq!(texts(&doc, &headers[0].paragraphs), ["First"]);
+        headers[0].used
+    };
+    assert!(used(1));
+    assert!(!used(0));
+}
+
+/// Header and note stories whose bounds run past their story's length are
+/// left out, not read from the stories after them.
+#[test]
+fn test_story_bounds_past_their_story_are_left_out() {
+    let _defaults = default_limits();
+    let sample = parts_sample();
+    let [mut word, table, data] = sample.streams();
+    // ccpFtn, ccpHdd, ccpEdn: shorter than what PlcffndTxt, PlcfHdd and
+    // PlcfendTxt name.
+    for at in [0x50, 0x54, 0x60] {
+        word[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+    }
+    let doc = open(cfb_with_streams(&[
+        ("WordDocument", &word),
+        ("0Table", &table),
+        ("Data", &data),
+    ]));
+    assert!(doc.parts().headers.is_empty());
+    assert!(doc.parts().notes.is_empty());
+    assert!(!doc.parts().text_boxes.is_empty());
+}
+
+/// A store entry or a shape record too short for its fixed fields is no
+/// picture and no shape: the bytes after it are not read as its own.
+#[test]
+fn test_records_too_short_for_their_fields_are_none() {
+    let _defaults = default_limits();
+    let read = |store: Vec<Vec<u8>>, shape: Vec<u8>| {
+        let mut doc = PartsDoc::default();
+        doc.stories[0] = vec![para("\u{8}")];
+        doc.tables = vec![
+            (40, plcf_spa(&[(0, 100)], doc.size(0))),
+            (50, art_content(&store, &[shape], &[])),
+        ];
+        open(doc.build())
+    };
+    let picture = art_shape(75, 100, 0, &[(0x4104, 1)]);
+    let doc = read(vec![art(0x62, 0xF007, &[]), art_fbse(&art_png(), u32::MAX)], picture);
+    let drawing = &doc.parts().drawings[0];
+    assert!(drawing.is_picture);
+    assert_eq!(drawing.format, None);
+    assert!(doc.picture(drawing).is_none());
+    // An FSP of four bytes: its shape has no id, so nothing is anchored.
+    let fsp = art(75 << 4 | 2, 0xF00A, &100u32.to_le_bytes());
+    let fopt = art(1 << 4 | 3, 0xF00B, &[0x04, 0x41, 1, 0, 0, 0]);
+    let shape = art(0xF, 0xF004, &[fsp, fopt].concat());
+    let doc = read(vec![art_fbse(&art_png(), u32::MAX)], shape);
+    assert!(doc.parts().drawings.is_empty());
+}
+
+/// An EMF BLIP record whose metafile is \`size\` zero bytes, compressed.
+fn compressed_emf(size: usize) -> Vec<u8> {
+    use std::io::Write;
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    zlib.write_all(&vec![0; size]).unwrap();
+    let packed = zlib.finish().unwrap();
+    // OfficeArtMetafileHeader: cbSize, rcBounds, ptSize, cbSave, compression
+    // (deflate), filter.
+    let mut header = (size as u32).to_le_bytes().to_vec();
+    header.extend_from_slice(&[0; 24]);
+    header.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+    header.extend_from_slice(&[0x00, 0xFE]);
+    art(0x3D40, 0xF01A, &[&[0; 16][..], &header, &packed].concat())
+}
+
+/// Two shapes that show the same compressed metafile: what they inflate to
+/// comes out of one allowance for the document, so the second no longer fits.
+#[test]
+fn test_pictures_share_one_allowance_to_inflate() {
+    let mut limits = LimitScope::new();
+    let mega = 1 << 20;
+    // A quarter of the memory is the allowance: one and a half pictures.
+    limits.set(
+        office_oxide::limits::max_memory_bytes,
+        office_oxide::limits::set_max_memory_bytes,
+        6 * mega,
+    );
+    let mut doc = PartsDoc::default();
+    doc.stories[0] = vec![para("\u{8}\u{8}")];
+    doc.tables = vec![
+        (40, plcf_spa(&[(0, 100), (1, 101)], doc.size(0))),
+        (
+            50,
+            art_content(
+                &[art_fbse(&compressed_emf(mega as usize), u32::MAX)],
+                &[
+                    art_shape(75, 100, 0, &[(0x4104, 1)]),
+                    art_shape(75, 101, 0, &[(0x4104, 1)]),
+                ],
+                &[],
+            ),
+        ),
+    ];
+    let doc = open(doc.build());
+    let drawings = &doc.parts().drawings;
+    assert_eq!(drawings.len(), 2);
+    let first = doc.picture(&drawings[0]).unwrap();
+    assert_eq!((first.format, first.data.len()), (ImageFormat::Emf, mega as usize));
+    assert!(doc.picture(&drawings[1]).is_none());
+    assert!(doc.picture(&drawings[0]).is_none());
+}
+
+/// A floating picture is copied out of its stream only up to the picture bytes
+/// a document may hold: past them it has no bytes.
+#[test]
+fn test_a_kept_picture_is_held_to_the_image_limit() {
+    let mut limits = LimitScope::new();
+    let picture = art(0x6E00, 0xF01E, &[&[0; 17], PNG, &vec![0; 300_000]].concat());
+    let read = |doc: &PartsDoc| open(doc.build());
+    let mut doc = PartsDoc::default();
+    doc.stories[0] = vec![para("\u{8}")];
+    doc.tables = vec![
+        (40, plcf_spa(&[(0, 100)], doc.size(0))),
+        (
+            50,
+            art_content(
+                &[art_fbse(&picture, u32::MAX)],
+                &[art_shape(75, 100, 0, &[(0x4104, 1)])],
+                &[],
+            ),
+        ),
+    ];
+    assert!(read(&doc).parts().drawings[0].format.is_some());
+    // Half the memory is the picture bytes: 200,000, under the 300,000 here.
+    limits.set(
+        office_oxide::limits::max_memory_bytes,
+        office_oxide::limits::set_max_memory_bytes,
+        400_000,
+    );
+    let doc = read(&doc);
+    let drawing = &doc.parts().drawings[0];
+    assert!(drawing.is_picture);
+    assert_eq!(drawing.format, None);
+    assert!(doc.picture(drawing).is_none());
+}
+
+/// A shape's OfficeArtFOPT with fixed properties, then the complex values in
+/// their order.
+fn shape_with(shape_type: u16, spid: u32, properties: &[(u16, u32)], complex: &[u8]) -> Vec<u8> {
+    let fsp = art(shape_type << 4 | 2, 0xF00A, &[spid.to_le_bytes(), [0; 4]].concat());
+    let mut fopt: Vec<u8> = properties
+        .iter()
+        .flat_map(|(id, op)| id.to_le_bytes().into_iter().chain(op.to_le_bytes()))
+        .collect();
+    fopt.extend_from_slice(complex);
+    let fopt = art((properties.len() as u16) << 4 | 3, 0xF00B, &fopt);
+    art(0xF, 0xF004, &[fsp, fopt].concat())
+}
+
+fn utf16z(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// The words of WordArt (gtextUNICODE), and a picture named by its file
+/// (pibName), not stored.
+#[test]
+fn test_word_art_and_a_linked_picture_are_read() {
+    let _defaults = default_limits();
+    let words = utf16z("Draft");
+    let name = utf16z("logo.png");
+    let mut doc = PartsDoc::default();
+    doc.stories[0] = vec![para("\u{8}\u{8}")];
+    doc.tables = vec![
+        (40, plcf_spa(&[(0, 100), (1, 101)], doc.size(0))),
+        (
+            50,
+            art_content(
+                &[],
+                &[
+                    shape_with(136, 100, &[(0x80C0, words.len() as u32)], &words),
+                    shape_with(75, 101, &[(0x8105, name.len() as u32)], &name),
+                ],
+                &[],
+            ),
+        ),
+    ];
+    let doc = open(doc.build());
+    let drawings = &doc.parts().drawings;
+    assert_eq!(drawings[0].word_art.as_deref(), Some("Draft"));
+    assert!(!drawings[0].is_picture);
+    assert!(drawings[1].is_picture);
+    assert_eq!(drawings[1].format, None);
+    assert!(doc.picture(&drawings[1]).is_none());
+}
+
+/// An inline picture whose PICF names a linked file first (MM_SHAPEFILE), and
+/// one that is a bare metafile after its PICF, as Word 6 wrote them.
+#[test]
+fn test_inline_pictures_of_the_older_kinds_are_read() {
+    let _defaults = default_limits();
+    let read = |data: Vec<u8>| {
+        let mut doc = PartsDoc::default();
+        doc.stories[0] = vec![para("\u{1}")];
+        doc.runs = vec![(1, vec![0x03, 0x6A, 0, 0, 0, 0])];
+        doc.data = data;
+        let doc = open(doc.build());
+        let drawing = doc.parts().drawings[0].clone();
+        (drawing.format, doc.picture(&drawing).map(|p| p.data))
+    };
+    // MM_SHAPEFILE: a length byte and the file's name before the shape.
+    let mut file = picf(&[], &[]);
+    file[6..8].copy_from_slice(&0x66u16.to_le_bytes());
+    file.extend_from_slice(&[4, b'a', b'.', b'p', b'g']);
+    file.extend(art_shape(75, 900, 0, &[(0x4104, 1)]));
+    file.extend(art_fbse(&art_png(), u32::MAX));
+    let lcb = file.len() as u32;
+    file[..4].copy_from_slice(&lcb.to_le_bytes());
+    assert_eq!(read(file), (Some(ImageFormat::Png), Some(PNG.to_vec())));
+    // A PICF of mm 8 (MM_ANISOTROPIC) and a WMF of nine words.
+    let mut wmf = vec![1, 0, 9, 0, 0, 3, 9, 0, 0, 0];
+    wmf.resize(18, 0);
+    let mut bare = picf(&[], &[]);
+    bare[6..8].copy_from_slice(&8u16.to_le_bytes());
+    bare.extend_from_slice(&wmf);
+    let lcb = bare.len() as u32;
+    bare[..4].copy_from_slice(&lcb.to_le_bytes());
+    assert_eq!(read(bare), (Some(ImageFormat::Wmf), Some(wmf)));
+}
