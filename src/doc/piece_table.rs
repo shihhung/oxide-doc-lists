@@ -735,6 +735,14 @@ fn strip_fields(
             },
             '\x15' => {
                 if let Some(field) = stack.pop() {
+                    // A field with no result whose instruction draws one
+                    // character (an enclosed one) gives it, where the field is.
+                    if !field.in_result && visible(&stack) {
+                        if let Some(text) = enclosed_character(&field.instruction) {
+                            track_chp_run(char_props, idx, &out, &mut chp_spans, &mut open_run);
+                            out.push_str(&text);
+                        }
+                    }
                     // Its result reached `out` only if every enclosing field
                     // was in its result too — otherwise `result_start` is an
                     // offset into text that was never emitted.
@@ -774,6 +782,82 @@ fn strip_fields(
     }
 
     (out, hyperlinks, chp_spans)
+}
+
+/// The longest instruction [`enclosed_character`] reads.
+pub(super) const MAX_ENCLOSED_INSTRUCTION: usize = 64;
+
+/// What an `EQ` field that encloses a character draws, as text: Word's
+/// "Enclose Characters" writes `EQ \o\ac(○,1)`, the frame and the character
+/// overlaid (`\o`) and centred on each other (`\ac`). A
+/// circle round 1 to 20 is ① to ⑳; any other frame (a square, a triangle) is
+/// left out and the character inside kept, so no frame reads as a box to tick.
+/// `None` for every other `EQ` and any other field.
+pub(super) fn enclosed_character(instruction: &str) -> Option<String> {
+    if instruction.chars().count() > MAX_ENCLOSED_INSTRUCTION {
+        return None;
+    }
+    let rest = instruction.trim_start();
+    let rest = rest
+        .get(..2)
+        .filter(|k| k.eq_ignore_ascii_case("eq"))
+        .map(|_| &rest[2..])?;
+    let rest = rest.trim_start().strip_prefix('\\')?;
+    let rest = rest
+        .get(..1)
+        .filter(|k| k.eq_ignore_ascii_case("o"))
+        .map(|_| &rest[1..])?;
+    let rest = rest.trim_start().strip_prefix('\\')?;
+    let rest = rest
+        .get(..2)
+        .filter(|k| k.eq_ignore_ascii_case("ac"))
+        .map(|_| &rest[2..])?;
+    let args = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let (a, b) = args.split_once([',', ';'])?;
+    let (a, b) = (raised(a), raised(b));
+    const FRAMES: &[char] = &['○', '◯', '□', '△', '◇', '☐', '〇'];
+    let frame = |s: &str| matches!(s.chars().collect::<Vec<_>>()[..], [c] if FRAMES.contains(&c));
+    let (frame, inside) = match (frame(a), frame(b)) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return None,
+    };
+    if inside.is_empty() || inside.contains(['\\', '(', ')']) {
+        return None;
+    }
+    let circle = matches!(frame, "○" | "◯" | "〇");
+    let number: Option<u32> = inside
+        .chars()
+        .map(|c| {
+            c.to_digit(10)
+                .or_else(|| ('０'..='９').contains(&c).then(|| c as u32 - '０' as u32))
+        })
+        .try_fold(0u32, |n, d| Some(n.checked_mul(10)? + d?));
+    match number {
+        Some(n @ 1..=20) if circle => char::from_u32(0x245F + n).map(String::from),
+        _ => Some(inside.to_string()),
+    }
+}
+
+/// An argument without the `\s\up` that raises it (`\s\up1(印)`), and without
+/// the spaces round it.
+fn raised(arg: &str) -> &str {
+    let arg = arg.trim();
+    let Some(rest) = arg.strip_prefix("\\s").or_else(|| arg.strip_prefix("\\S")) else {
+        return arg;
+    };
+    let rest = rest.trim_start();
+    let Some(rest) = rest
+        .get(..3)
+        .filter(|k| k.eq_ignore_ascii_case("\\up"))
+        .map(|_| &rest[3..])
+    else {
+        return arg;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ');
+    rest.strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .map_or(arg, str::trim)
 }
 
 /// Apply `sanitize_text`'s non-field control-character mappings to a single
@@ -917,6 +1001,52 @@ mod tests {
         assert_eq!(decoded, text);
         let at: Vec<u32> = fonts.iter().map(|&(cp, _)| cp).collect();
         assert_eq!(at, [0, 1, 2]);
+    }
+
+    /// "Enclose Characters": a circled number up to 20 is the one character;
+    /// past 20, or round another frame, the character inside is kept and the
+    /// frame left out; any other `EQ` reads as before.
+    #[test]
+    fn test_an_enclosed_character_is_its_text() {
+        for (instruction, text) in [
+            (" EQ \\o\\ac(○,1)", Some("①")),
+            ("eq \\o\\ac(○, 20 )", Some("⑳")),
+            ("eq \\O \\AC(◯,\\s\\up 1(3))", Some("③")),
+            ("eq \\o\\ac(１２,○)", Some("⑫")),
+            ("eq \\o\\ac(○,21)", Some("21")),
+            ("eq \\o\\ac(○,0)", Some("0")),
+            ("eq \\o\\ac(○,A)", Some("A")),
+            ("eq \\o\\ac(□,印)", Some("印")),
+            ("eq \\o\\ac(△,\\s\\up1(甲))", Some("甲")),
+            ("eq \\o\\ac(○,○)", None),
+            ("eq \\o\\ac(○,)", None),
+            ("eq \\o\\ac(ab,cd)", None),
+            ("eq \\o(○,1)", None),
+            ("eq \\f(1,2)", None),
+            ("eq \\o\\ac(○,1", None),
+            ("PAGE", None),
+            ("", None),
+        ] {
+            assert_eq!(enclosed_character(instruction).as_deref(), text, "{instruction}");
+        }
+        let long = format!("eq \\o\\ac(○,1){}", " ".repeat(MAX_ENCLOSED_INSTRUCTION));
+        assert_eq!(enclosed_character(&long), None);
+    }
+
+    /// The enclosed character is where its field is, in the text of every
+    /// reader; a field in another field's instruction or with a result of its
+    /// own gives nothing more.
+    #[test]
+    fn test_an_enclosed_character_stands_where_its_field_is() {
+        let enclosed = "\u{13} EQ \\o\\ac(○,2)\u{15}";
+        assert_eq!(sanitize_text(&format!("item {enclosed} two")), "item ② two");
+        let props = vec![crate::doc::sprm::ChpProps::default(); 40];
+        let (text, ..) = sanitize_text_with_hyperlinks_and_chp(&format!("a{enclosed}b"), &props);
+        assert_eq!(text, "a②b");
+        let hidden = format!("\u{13}IF {enclosed}\u{15}x");
+        assert_eq!(sanitize_text(&hidden), "x");
+        let with_result = "\u{13} EQ \\o\\ac(○,2)\u{14}(2)\u{15}";
+        assert_eq!(sanitize_text(with_result), "(2)");
     }
 
     #[test]

@@ -19,7 +19,8 @@ use super::fonts::SymbolRuns;
 use super::images::{DocImage, ImageFormat, picf_picture_at};
 use super::papx::DocParagraph;
 use super::piece_table::{
-    Piece, decode_cp_range_symbols, extract_text_range_excluding_symbols, piece_backed_cp_end,
+    MAX_ENCLOSED_INSTRUCTION, Piece, decode_cp_range_symbols, enclosed_character,
+    extract_text_range_excluding_symbols, piece_backed_cp_end,
 };
 use super::sprm::ChpProps;
 use crate::cfb::blip::{BlipDiagnostics, extract_one_blip};
@@ -296,15 +297,20 @@ fn units(word: &[u8], pieces: &[Piece], total: u32) -> Vec<u16> {
 struct OpenFields {
     /// For each, whether its separator has been passed.
     in_result: Vec<bool>,
+    /// The instruction of each, as far as [`enclosed_character`] reads one.
+    instructions: Vec<String>,
     /// How many are still in their instruction.
     in_instruction: usize,
 }
 
 impl OpenFields {
-    fn step(&mut self, unit: u16) {
+    /// Take the next unit; for one that closes a field, the characters the
+    /// field gives where it is (see [`enclosed_character`]).
+    fn step(&mut self, unit: u16) -> usize {
         match unit {
             0x13 => {
                 self.in_result.push(false);
+                self.instructions.push(String::new());
                 self.in_instruction += 1;
             },
             0x14 => {
@@ -313,9 +319,25 @@ impl OpenFields {
                     self.in_instruction -= 1;
                 }
             },
-            0x15 if self.in_result.pop() == Some(false) => self.in_instruction -= 1,
-            _ => {},
+            0x15 => {
+                let instruction = self.instructions.pop().unwrap_or_default();
+                if self.in_result.pop() == Some(false) {
+                    self.in_instruction -= 1;
+                    if self.in_instruction == 0 {
+                        return enclosed_character(&instruction).map_or(0, |t| t.chars().count());
+                    }
+                }
+            },
+            _ => {
+                let instruction = self.instructions.last_mut();
+                if let (Some(instruction), Some(false)) = (instruction, self.in_result.last()) {
+                    if instruction.len() <= 4 * MAX_ENCLOSED_INSTRUCTION {
+                        instruction.extend(char::from_u32(u32::from(unit)));
+                    }
+                }
+            },
         }
+        0
     }
 }
 
@@ -358,7 +380,7 @@ fn offsets_in_paragraphs(
                 continue;
             }
             let unit = units[cp];
-            fields.step(unit);
+            count += fields.step(unit) as u32;
             let low = after_high && (0xDC00..0xE000).contains(&unit);
             after_high = (0xD800..0xDC00).contains(&unit);
             let mark = matches!(unit, 0x01 | 0x02 | 0x05 | 0x08 | 0x13..=0x15 | 0x1F);

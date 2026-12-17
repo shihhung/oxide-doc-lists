@@ -103,7 +103,7 @@ fn test_a_place_counts_the_characters_of_the_paragraphs_text() {
     // character, so the pair is patched in.
     doc.stories[0] = vec![
         para("first."),
-        para("gone(\u{13}PAGE\u{14}9\u{15}\u{1F}PQ\u{8}tail"),
+        para("gone(\u{13}PAGE\u{14}9\u{15}\u{1F}PQ\u{13}eq \\o\\ac(○,4)\u{15}\u{8}tail"),
     ];
     doc.runs = vec![
         (7, Vec::new()),
@@ -121,7 +121,10 @@ fn test_a_place_counts_the_characters_of_the_paragraphs_text() {
     let doc = open(cfb_with_streams(&[("WordDocument", &word), ("0Table", &table)]));
     let drawing = &doc.parts().drawings[0];
     assert!(!drawing.is_picture && !drawing.has_text);
-    assert_eq!(before(&doc, drawing.place.paragraph.unwrap()), (1, "\u{F0A8}9\u{1F600}".into()));
+    assert_eq!(
+        before(&doc, drawing.place.paragraph.unwrap()),
+        (1, "\u{F0A8}9\u{1F600}④".into())
+    );
 }
 
 #[test]
@@ -447,4 +450,23 @@ fn test_parts_that_repeat_are_not_read_over_and_over() {
     let small = time(2000).max(std::time::Duration::from_millis(5));
     let large = time(16000);
     assert!(large < small * 40, "8 times the input took {small:?}, then {large:?}");
+}
+
+/// A character enclosed with Word's "Enclose Characters" (an `EQ` field with no
+/// result) reads as ① in every reader; round another frame, as the character.
+#[test]
+fn test_enclosed_characters_are_read() {
+    let _defaults = default_limits();
+    let mut doc = PartsDoc::default();
+    doc.stories[0] = vec![para(
+        "\u{13} EQ \\o\\ac(○,1)\u{15} first \u{13}eq \\o\\ac(□,\\s\\up1(B))\u{15} seal",
+    )];
+    let doc = open(doc.build());
+    assert_eq!(doc.paragraph_list_info()[0].text, "① first B seal");
+    assert!(doc.plain_text().contains("① first B seal"));
+    let ir = office_oxide::Document::from_reader(
+        Cursor::new(parts_sample().build()),
+        office_oxide::DocumentFormat::Doc,
+    );
+    assert!(ir.is_ok());
 }
