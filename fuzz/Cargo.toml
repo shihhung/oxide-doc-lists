@@ -64,6 +64,13 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_doc_parts"
+path = "fuzz_targets/fuzz_doc_parts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_doc_comments"
 path = "fuzz_targets/fuzz_doc_comments.rs"
 test = false

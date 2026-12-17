@@ -51,6 +51,8 @@ const PIDSI_LASTAUTHOR: u32 = 8;
 const PIDSI_REVNUMBER: u32 = 9;
 const PIDSI_CREATE_DTM: u32 = 12;
 const PIDSI_LASTSAVE_DTM: u32 = 13;
+/// `PIDSI_PAGECOUNT` ([MS-OSHARED] §2.3.3.2.1): the pages at the last save.
+const PIDSI_PAGECOUNT: u32 = 14;
 
 // Property IDs of the `DocumentSummaryInformation` FMTID
 // ({D5CDD502-2E9C-101B-9397-08002B2CF9AE}), [MS-OSHARED] §2.3.3.2.2.
@@ -61,6 +63,7 @@ const PIDDSI_MANAGER: u32 = 0x0E;
 /// `PIDDSI_COMPANY`: the company.
 const PIDDSI_COMPANY: u32 = 0x0F;
 
+const VT_I4: u16 = 0x0003;
 const VT_LPSTR: u16 = 0x001E;
 const VT_LPWSTR: u16 = 0x001F;
 const VT_FILETIME: u16 = 0x0040;
@@ -91,6 +94,9 @@ pub struct SummaryProperties {
     pub last_author: Option<String>,
     /// `PIDSI_REVNUMBER` (9).
     pub revision: Option<String>,
+    /// `PIDSI_PAGECOUNT` (14): how many pages the document had when it was last
+    /// saved. `None` also for a negative count.
+    pub pages: Option<u32>,
     /// `PIDDSI_CATEGORY`, from `\x05DocumentSummaryInformation`.
     pub category: Option<String>,
     /// `PIDDSI_MANAGER`, from `\x05DocumentSummaryInformation`.
@@ -127,6 +133,7 @@ impl SummaryProperties {
         fill(&mut self.category, other.category);
         fill(&mut self.manager, other.manager);
         fill(&mut self.company, other.company);
+        self.pages = self.pages.or(other.pages);
         self.has_digital_signature |= other.has_digital_signature;
     }
 }
@@ -290,6 +297,11 @@ fn parse_property_set(data: &[u8], base: usize, slot: StringSlot) -> Option<Summ
             },
             _ => match slot(&mut out, id) {
                 Some(field) => field,
+                // In the other set this id is a string, the manager.
+                None if id == PIDSI_PAGECOUNT => {
+                    out.pages = read_i4(data, value_at).and_then(|n| u32::try_from(n).ok());
+                    continue;
+                },
                 None => continue,
             },
         };
@@ -309,6 +321,12 @@ fn read_i2(data: &[u8], pos: usize) -> Option<i16> {
     }
     let ty = u16::from_le_bytes([data[pos], data[pos + 1]]);
     (ty == VT_I2).then(|| i16::from_le_bytes([data[pos + 4], data[pos + 5]]))
+}
+
+/// Read a `VT_I4` `TypedPropertyValue` at `pos`.
+fn read_i4(data: &[u8], pos: usize) -> Option<i32> {
+    let &[t0, t1, _, _, a, b, c, d] = data.get(pos..)?.first_chunk::<8>()?;
+    (u16::from_le_bytes([t0, t1]) == VT_I4).then(|| i32::from_le_bytes([a, b, c, d]))
 }
 
 /// Read a `TypedPropertyValue` whose `Type` is `VT_LPSTR` or `VT_LPWSTR`
@@ -659,6 +677,53 @@ mod tests {
     /// author and so on; the same IDs in another property set (here the
     /// `DocumentSummaryInformation` FMTID, where PID 2 is the category)
     /// were read as if they did.
+    /// The page count is a `VT_I4`; a negative one counts nothing, and the same
+    /// id in the other property set is the manager.
+    #[test]
+    fn test_page_count_is_read_from_the_summary_information_alone() {
+        let i4 = |ty: u16, n: i32| {
+            let mut v = ty.to_le_bytes().to_vec();
+            v.extend_from_slice(&[0, 0]);
+            v.extend_from_slice(&n.to_le_bytes());
+            v
+        };
+        let pages = |value: Vec<u8>| {
+            parse_summary_information(&build_stream(&[(PIDSI_PAGECOUNT, value)]))
+                .and_then(|s| s.pages)
+        };
+        assert_eq!(pages(i4(VT_I4, 12)), Some(12));
+        assert_eq!(pages(i4(VT_I4, -1)), None);
+        assert_eq!(pages(i4(VT_I2, 12)), None);
+        assert_eq!(pages(vec![3, 0, 0, 0, 12]), None); // cut short
+        assert_eq!(pages(lpstr("12")), None);
+        let manager = build_stream_with_fmtid(
+            &FMTID_DOC_SUMMARY_INFORMATION,
+            &[(PIDDSI_MANAGER, lpstr("A Manager"))],
+        );
+        let read = parse_document_summary_information(&manager).unwrap();
+        assert_eq!((read.manager.as_deref(), read.pages), (Some("A Manager"), None));
+    }
+
+    /// 2,000 copies of a property set with one word changed to a size, offset
+    /// or count no file has: an answer or none, never a panic.
+    #[test]
+    fn test_a_damaged_property_set_never_panics() {
+        let page_count = [VT_I4.to_le_bytes(), [0; 2], [9, 0], [0; 2]].concat();
+        let good = build_stream(&[
+            (PIDSI_TITLE, lpstr("A title")),
+            (PIDSI_PAGECOUNT, page_count),
+        ]);
+        let extremes = [0, 1, 3, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF8, u32::MAX, 14];
+        for i in 0..2000usize {
+            let mut bad = good.clone();
+            let at = i * 2 % (bad.len() - 3);
+            let value: u32 = extremes[i / bad.len() % extremes.len()];
+            bad[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            bad.truncate(good.len() - i % 5);
+            let _ = parse_summary_information(&bad);
+        }
+    }
+
     #[test]
     fn test_property_set_with_another_fmtid_is_not_read_as_summary_information() {
         let doc_summary: [u8; 16] = [

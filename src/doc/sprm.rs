@@ -1110,6 +1110,14 @@ pub struct RareChpProps {
     /// font-table index and the character code of the symbol the run's U+0028
     /// stands for.
     pub symbol: Option<(u16, u16)>,
+    /// `sprmCPicLocation` (0x6A03): where in the Data stream the picture is
+    /// that the run's U+0001 stands for.
+    pub pic_location: Option<u32>,
+    /// `sprmCFData` (0x0806): the U+0001 stands for a form field's data, not a
+    /// picture.
+    pub f_data: bool,
+    /// `sprmCFOle2` (0x080A): the character stands for an embedded object.
+    pub f_ole2: bool,
     /// In the runs of a paragraph's text: the characters are in this symbol
     /// font ([`super::fonts`]).
     pub symbol_font: Option<Arc<str>>,
@@ -1296,6 +1304,29 @@ chp_sprm_dispatch! {
             props.istd_char = Some(u16::from_le_bytes([operand[0], operand[1]]));
             props.toggles.apply(0x4A30, operand);
             props.resolve_toggles(ToggleValues::default());
+        }
+    }
+
+    /// Signed 4-byte integer (spra 3): an offset in the Data stream. A negative
+    /// one names no place.
+    "sprmCPicLocation" @ "2.6.1" => [0x6A03] (props, operand) {
+        if let Some(b) = operand.first_chunk::<4>() {
+            props.rare.get_or_insert_default().pic_location =
+                u32::try_from(i32::from_le_bytes(*b)).ok();
+        }
+    }
+
+    /// Bool8 (spra 0): binary data, not a picture.
+    "sprmCFData" @ "2.6.1" => [0x0806] (props, operand) {
+        if let Some(&b) = operand.first() {
+            props.rare.get_or_insert_default().f_data = b != 0;
+        }
+    }
+
+    /// Bool8 (spra 0): an OLE object's placeholder.
+    "sprmCFOle2" @ "2.6.1" => [0x080A] (props, operand) {
+        if let Some(&b) = operand.first() {
+            props.rare.get_or_insert_default().f_ole2 = b != 0;
         }
     }
 
@@ -2239,6 +2270,9 @@ mod tests {
         (0x4A4F, "sprmCRgFtc0"),
         (0x4A51, "sprmCRgFtc2"),
         (0x6A09, "sprmCSymbol"),
+        (0x6A03, "sprmCPicLocation"),
+        (0x0806, "sprmCFData"),
+        (0x080A, "sprmCFOle2"),
         (0x4A30, "sprmCIstd"),
         (0x0837, "sprmCFStrike"),
         (0x2A53, "sprmCFDStrike"),
@@ -2318,6 +2352,20 @@ mod tests {
         let symbol = |g: &[u8]| extract_chp_props(g).rare.and_then(|r| r.symbol);
         assert_eq!(symbol(&[0x09, 0x6A, 0x02, 0x00, 0xA8, 0xF0]), Some((2, 0xF0A8)));
         assert_eq!(symbol(&[0x09, 0x6A, 0x02, 0x00, 0xA8]), None);
+    }
+
+    /// Where a picture is, is read whole or not at all, and a negative offset is
+    /// none.
+    #[test]
+    fn test_the_place_of_a_picture_is_read() {
+        let place = |g: &[u8]| extract_chp_props(g).rare.and_then(|r| r.pic_location);
+        assert_eq!(place(&[0x03, 0x6A, 0x00, 0x10, 0x00, 0x00]), Some(0x1000));
+        assert_eq!(place(&[0x03, 0x6A, 0xFF, 0xFF, 0xFF, 0xFF]), None);
+        assert_eq!(place(&[0x03, 0x6A, 0x00, 0x10]), None);
+        let rare = extract_chp_props(&[0x06, 0x08, 0x01, 0x0A, 0x08, 0x01])
+            .rare
+            .unwrap();
+        assert!(rare.f_data && rare.f_ole2);
     }
 
     #[test]

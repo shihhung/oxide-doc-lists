@@ -712,6 +712,32 @@ pub fn build_paragraphs_symbols(
     styles: &[StyleDef],
     symbols: &SymbolRuns,
 ) -> Vec<DocParagraph> {
+    build_paragraphs_within(
+        word_doc,
+        pieces,
+        fkp,
+        (0, text_len),
+        lid,
+        sorted_chp_runs,
+        section_ends,
+        styles,
+        symbols,
+    )
+}
+
+/// As [`build_paragraphs_symbols`], for the positions `from..to`: the stories
+/// after the main text are made of paragraphs too.
+pub(super) fn build_paragraphs_within(
+    word_doc: &[u8],
+    pieces: &[Piece],
+    fkp: &[FkpParagraph],
+    (from, to): (u32, u32),
+    lid: u16,
+    sorted_chp_runs: &[(u32, u32, ChpProps)],
+    section_ends: &[u32],
+    styles: &[StyleDef],
+    symbols: &SymbolRuns,
+) -> Vec<DocParagraph> {
     // PAPX runs in CP space: every FKP run intersected with every piece.
     // A paragraph is then the text up to and including the next paragraph
     // mark, and its properties are the run holding that mark ([MS-DOC]
@@ -725,7 +751,7 @@ pub fn build_paragraphs_symbols(
             fc_index
                 .cp_ranges(fp.fc_start, fp.fc_end)
                 .into_iter()
-                .map(move |(a, b)| (a.min(text_len), b.min(text_len), fp))
+                .map(move |(a, b)| (a.clamp(from, to), b.clamp(from, to), fp))
         })
         .filter(|(a, b, _)| b > a)
         .collect();
@@ -741,7 +767,7 @@ pub fn build_paragraphs_symbols(
     let mut out = Vec::with_capacity(pap.len());
     let mut buf: Vec<char> = Vec::new();
     let mut buf_props: Vec<ChpProps> = Vec::new();
-    let mut cursor = 0u32;
+    let mut cursor = from;
     let empty = FkpParagraph {
         fc_start: 0,
         fc_end: 0,

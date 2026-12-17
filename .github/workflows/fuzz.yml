@@ -77,8 +77,9 @@ jobs:
           cargo fuzz run fuzz_parse -- -max_total_time="$secs" -rss_limit_mb=4096 -timeout=10
           # The structure-aware targets reach parsers whole-file fuzzing rarely
           # gets to (salvage of damaged parts, default-password decryption, the
-          # .doc font table); a short run each.
-          for target in fuzz_ooxml_salvage fuzz_default_password fuzz_doc_header_fonts; do
+          # .doc font table, the .doc text boxes, pictures and notes); a short
+          # run each.
+          for target in fuzz_ooxml_salvage fuzz_default_password fuzz_doc_header_fonts fuzz_doc_parts; do
             cargo fuzz run "$target" -- -max_total_time=$((secs / 3)) -rss_limit_mb=4096 -timeout=10
           done
 

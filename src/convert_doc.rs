@@ -876,6 +876,14 @@ fn story_paragraphs(body: &str) -> Vec<Element> {
         .collect()
 }
 
+/// The elements of a story's paragraphs (a text box, a note, a header), tables
+/// and lists among them; no line is guessed to be a heading.
+pub(crate) fn story_elements(paragraphs: &[DocParagraph], lists: &ListFormatting) -> Vec<Element> {
+    let mut elements = Vec::new();
+    walk_paragraphs(paragraphs, true, &mut elements, lists);
+    elements
+}
+
 /// Whether the structured walk can be cut after `p` without splitting a
 /// table (the next paragraph is still inside one) or a list (both are
 /// list items, which `walk_paragraphs` would otherwise emit as two lists).

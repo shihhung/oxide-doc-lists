@@ -15,9 +15,10 @@ use super::fonts::{SymbolRuns, is_symbol_font, parse_font_names};
 use super::images::{DocImage, extract_images_diagnosed};
 use super::list_format::ListFormatting;
 use super::papx::{
-    DocParagraph, UnreadFkpPages, build_paragraphs_symbols, paragraph_style_ranges,
-    parse_papx_paragraphs, resolve_huge_papx, runs_work_too_large,
+    DocParagraph, UnreadFkpPages, build_paragraphs_symbols, build_paragraphs_within,
+    paragraph_style_ranges, parse_papx_paragraphs, resolve_huge_papx, runs_work_too_large,
 };
+use super::parts::{DocParts, DrawingPart};
 use super::piece_table::{
     ParsedPieces, Piece, covers_declared_length, extract_text_range_excluding_symbols,
     extract_text_range_symbols, parse_clx_diagnosed, sanitize_text,
@@ -55,7 +56,8 @@ pub struct ParagraphListInfo {
     pub style_ilvl: Option<u8>,
     /// The zero-based outline level when the paragraph is a heading.
     pub heading: Option<u8>,
-    /// Main-text CP just past the paragraph's mark.
+    /// CP just past the paragraph's mark, counted over every story, the main
+    /// text first.
     pub cp_end: u32,
     /// For a row end with a row definition: each cell's `fVertMerge`
     /// (0 none, 1 continuation, 3 first cell of a merge). Empty otherwise.
@@ -140,6 +142,10 @@ pub struct DocDocument {
     /// The PlcfBtePapx pages (paragraph formatting) of the main document
     /// that went unread.
     paragraph_pages_unread: UnreadFkpPages,
+    /// The paragraphs of the stories after the main text, in its order.
+    story_paragraphs: Vec<DocParagraph>,
+    /// Text boxes, pictures, notes, headers and footers.
+    parts: DocParts,
 }
 
 /// One of the subdocuments stored after the main text in a `.doc`.
@@ -589,6 +595,7 @@ impl DocDocument {
         // tables or lists, so `doc_to_ir` falls back to the line heuristic.
         let mut style_warnings = crate::core::notice::Notices::new();
         let mut style_lists = Vec::new();
+        let mut story_paragraphs = Vec::new();
         let paragraphs = if let Some((fkp, unresolved, too_large)) = papx {
             if too_large {
                 paragraph_pages_unread.set_aside = true;
@@ -618,6 +625,18 @@ impl DocDocument {
                 style_lists = (0..styles.len())
                     .map(|istd| super::styles::style_list_for_istd(&styles, istd as u16))
                     .collect();
+                // After the loop above, `cp` is where the last story ends.
+                story_paragraphs = build_paragraphs_within(
+                    &word_doc,
+                    &pieces,
+                    &fkp,
+                    (fib.text_len, cp),
+                    fib.lid,
+                    &chp_cp_runs,
+                    &[],
+                    &styles,
+                    &symbols,
+                );
                 build_paragraphs_symbols(
                     &word_doc,
                     &pieces,
@@ -633,6 +652,18 @@ impl DocDocument {
         } else {
             Vec::new()
         };
+
+        let parts = super::parts::read(&super::parts::Source {
+            word: &word_doc,
+            table: &table_stream,
+            data: &data_stream,
+            fib: &fib,
+            pieces: &pieces,
+            runs: &chp_cp_runs,
+            symbols: &symbols,
+            main: &paragraphs,
+            stories: &story_paragraphs,
+        });
 
         let mut list_formatting = ListFormatting::parse(
             &table_stream,
@@ -678,6 +709,8 @@ impl DocDocument {
             warnings,
             character_pages_unread,
             paragraph_pages_unread,
+            story_paragraphs,
+            parts,
         })
     }
 
@@ -782,6 +815,8 @@ impl DocDocument {
                 ..UnreadFkpPages::default()
             },
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
         })
     }
 
@@ -840,6 +875,8 @@ impl DocDocument {
                 ..UnreadFkpPages::default()
             },
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
         })
     }
 
@@ -1000,7 +1037,41 @@ impl DocDocument {
     /// [`ParagraphListInfo`]: the paragraphs `to_ir` builds its elements from,
     /// empty ones included. Empty when the document has no PAPX FKP.
     pub fn paragraph_list_info(&self) -> Vec<ParagraphListInfo> {
-        self.paragraphs
+        self.list_info(&self.paragraphs)
+    }
+
+    /// As [`Self::paragraph_list_info`], for the stories after the main text:
+    /// footnotes, headers and footers, comments, endnotes, text boxes and the
+    /// header document's text boxes. [`Self::parts`] names them by index.
+    pub fn story_paragraph_list_info(&self) -> Vec<ParagraphListInfo> {
+        self.list_info(&self.story_paragraphs)
+    }
+
+    /// The text boxes, pictures, notes, headers and footers, each with its
+    /// place. Empty for a Word 6.0/95 file and older.
+    ///
+    /// `to_ir` has their text too, at the end of the document or in the
+    /// section's headers; read it here or there, not both.
+    pub fn parts(&self) -> &DocParts {
+        &self.parts
+    }
+
+    /// The elements (paragraphs, lists, tables) of some of the paragraphs of
+    /// [`Self::story_paragraph_list_info`], as `to_ir` gives the main text's.
+    pub fn story_elements(&self, paragraphs: std::ops::Range<usize>) -> Vec<crate::ir::Element> {
+        let paragraphs = self.story_paragraphs.get(paragraphs).unwrap_or_default();
+        crate::convert_doc::story_elements(paragraphs, &self.list_formatting)
+    }
+
+    /// The picture a drawing of [`Self::parts`] shows: the file's own bytes, a
+    /// compressed metafile inflated. `None` when it shows none, or one that
+    /// cannot be read.
+    pub fn picture(&self, drawing: &DrawingPart) -> Option<DocImage> {
+        drawing.picture(&self.data_stream)
+    }
+
+    fn list_info(&self, paragraphs: &[DocParagraph]) -> Vec<ParagraphListInfo> {
+        paragraphs
             .iter()
             .map(|p| ParagraphListInfo {
                 text: p.text.clone(),
@@ -1669,7 +1740,12 @@ fn parse_plcf_spa(table_stream: &[u8], fc: u32, lcb: u32) -> Vec<(u32, u32)> {
 /// A PLC ([MS-DOC] §2.2.2) of `elem`-byte data elements at `fc..fc + lcb`
 /// in the Table stream: `(n, offset of aData[0])` when it is in bounds and
 /// `lcb` is exactly `4 * (n + 1) + elem * n` for some `n`.
-fn plc_layout(table_stream: &[u8], fc: u32, lcb: u32, elem: usize) -> Option<(usize, usize)> {
+pub(super) fn plc_layout(
+    table_stream: &[u8],
+    fc: u32,
+    lcb: u32,
+    elem: usize,
+) -> Option<(usize, usize)> {
     let start = fc as usize;
     let end = start.checked_add(lcb as usize)?;
     if lcb < 4 || end > table_stream.len() {
@@ -1958,6 +2034,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2003,6 +2081,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
         };
         let ir = crate::convert_doc::doc_to_ir(&doc);
         assert!(ir.metadata.text_truncated);
@@ -2041,6 +2121,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
         };
         let text = doc.plain_text();
         assert_eq!(text, "Body\n[Embedded Equation Editor/MathType Object]\n");
@@ -2071,6 +2153,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2098,6 +2182,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2131,6 +2217,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2164,6 +2252,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2193,6 +2283,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2230,6 +2322,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),
@@ -2255,6 +2349,8 @@ mod tests {
             warnings: crate::core::notice::Notices::new(),
             character_pages_unread: UnreadFkpPages::default(),
             paragraph_pages_unread: UnreadFkpPages::default(),
+            story_paragraphs: Vec::new(),
+            parts: DocParts::default(),
             header_footers: Vec::new(),
             text_budget: crate::limits::TextBudget::new(),
             data_stream: Vec::new(),

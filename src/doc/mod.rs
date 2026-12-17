@@ -19,6 +19,7 @@ pub mod images;
 mod list_format;
 mod ole_objects;
 mod papx;
+mod parts;
 mod piece_table;
 mod sprm;
 pub(crate) mod styles;
@@ -42,6 +43,7 @@ pub(crate) use list_format::ListFormatting;
 pub use ole_objects::EmbeddedOleObject;
 pub(crate) use papx::DocParagraph;
 pub use papx::UnreadFkpPages;
+pub use parts::{DocParts, DrawingPart, HeaderPart, NotePart, Place, Placement, TextBoxPart};
 pub(crate) use piece_table::HyperlinkSpan;
 #[cfg(test)]
 pub(crate) use sprm::TapCellInfo;

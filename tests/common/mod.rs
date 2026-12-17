@@ -305,6 +305,312 @@ pub fn with_char_runs(word_doc: &mut Vec<u8>, table: &mut Vec<u8>, runs: &[(usiz
     word_doc[0x00FE..0x0102].copy_from_slice(&12u32.to_le_bytes());
 }
 
+/// A `.doc` with text in every story and the tables that name its parts, for
+/// [`office_oxide::doc::DocDocument::parts`].
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct PartsDoc {
+    /// The paragraphs of the main text, the footnotes, the header document, the
+    /// comments, the endnotes, the text boxes and the header text boxes.
+    pub stories: [Vec<Para>; 7],
+    /// Character runs from the start of the text (see [`with_char_runs`]).
+    pub runs: Vec<(usize, Vec<u8>)>,
+    /// `(i, bytes)`: what the `i`th fc/lcb pair of `FibRgFcLcb97` names.
+    pub tables: Vec<(usize, Vec<u8>)>,
+    /// `(offset, bytes)` to write in the WordDocument stream, in the room the
+    /// FIB leaves: 0x3A0 to 0x400.
+    pub word: Vec<(usize, Vec<u8>)>,
+    /// The Data stream.
+    pub data: Vec<u8>,
+}
+
+#[allow(dead_code)]
+impl PartsDoc {
+    /// The position of `text` in a story, counted from the story's start.
+    pub fn cp(&self, story: usize, text: &str) -> u32 {
+        let all: String = self.stories[story]
+            .iter()
+            .flat_map(|p| p.text.chars().chain([p.terminator]))
+            .collect();
+        let at = all.find(text).expect("the story has the text");
+        all[..at].chars().count() as u32
+    }
+
+    /// How many characters a story has.
+    pub fn size(&self, story: usize) -> u32 {
+        let chars = |p: &Para| p.text.chars().count() as u32 + 1;
+        self.stories[story].iter().map(chars).sum()
+    }
+
+    /// The `WordDocument`, `0Table` and `Data` streams.
+    pub fn streams(&self) -> [Vec<u8>; 3] {
+        let all: Vec<Para> = self
+            .stories
+            .iter()
+            .flatten()
+            .map(|p| Para {
+                text: p.text,
+                terminator: p.terminator,
+                grpprl: p.grpprl.clone(),
+            })
+            .collect();
+        let (mut word, mut table) =
+            build_doc_streams(&all, &Subdocs::default(), FibTweaks::default());
+        // ccpText, ccpFtn, ccpHdd, ccpAtn, ccpEdn, ccpTxbx, ccpHdrTxbx
+        for (i, at) in [0x4C, 0x50, 0x54, 0x5C, 0x60, 0x64, 0x68]
+            .into_iter()
+            .enumerate()
+        {
+            word[at..at + 4].copy_from_slice(&self.size(i).to_le_bytes());
+        }
+        if !self.runs.is_empty() {
+            with_char_runs(&mut word, &mut table, &self.runs);
+        }
+        for (i, bytes) in &self.tables {
+            let at = 0x9A + i * 8;
+            word[at..at + 4].copy_from_slice(&(table.len() as u32).to_le_bytes());
+            word[at + 4..at + 8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            table.extend_from_slice(bytes);
+        }
+        for (at, bytes) in &self.word {
+            word[*at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        [word, table, self.data.clone()]
+    }
+
+    /// The file.
+    pub fn build(&self) -> Vec<u8> {
+        let [word, table, data] = self.streams();
+        cfb_with_streams(&[("WordDocument", &word), ("0Table", &table), ("Data", &data)])
+    }
+}
+
+/// A PLC: its CPs, then its data elements.
+#[allow(dead_code)]
+pub fn plc(cps: &[u32], elements: &[Vec<u8>]) -> Vec<u8> {
+    let cps = cps.iter().flat_map(|cp| cp.to_le_bytes());
+    cps.chain(elements.concat()).collect()
+}
+
+/// A `PlcfSpa` of `(anchor, shape id)`, over a story of `len` characters.
+#[allow(dead_code)]
+pub fn plcf_spa(anchors: &[(u32, u32)], len: u32) -> Vec<u8> {
+    let cps: Vec<u32> = anchors.iter().map(|a| a.0).chain([len]).collect();
+    let spas: Vec<Vec<u8>> = anchors
+        .iter()
+        .map(|a| [&a.1.to_le_bytes()[..], &[0; 22]].concat())
+        .collect();
+    plc(&cps, &spas)
+}
+
+/// A `PlcftxbxTxt` of `(length, shape id, reusable)`, with the entry that ends
+/// it.
+#[allow(dead_code)]
+pub fn plcf_txbx(boxes: &[(u32, u32, bool)]) -> Vec<u8> {
+    let mut cps = vec![0];
+    let mut entries = Vec::new();
+    for &(len, lid, reusable) in boxes {
+        cps.push(cps[cps.len() - 1] + len);
+        let mut entry = vec![0u8; 22];
+        entry[8] = u8::from(reusable);
+        entry[14..18].copy_from_slice(&lid.to_le_bytes());
+        entries.push(entry);
+    }
+    cps.push(cps[cps.len() - 1] + 1);
+    entries.push(vec![0; 22]);
+    plc(&cps, &entries)
+}
+
+/// An OfficeArt record: `ver_inst` is the version and instance word.
+#[allow(dead_code)]
+pub fn art(ver_inst: u16, ty: u16, body: &[u8]) -> Vec<u8> {
+    let mut v = ver_inst.to_le_bytes().to_vec();
+    v.extend_from_slice(&ty.to_le_bytes());
+    v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    v.extend_from_slice(body);
+    v
+}
+
+/// A shape: its type, id, `OfficeArtFSP` flags and properties.
+#[allow(dead_code)]
+pub fn art_shape(shape_type: u16, spid: u32, flags: u32, properties: &[(u16, u32)]) -> Vec<u8> {
+    let fsp = [spid.to_le_bytes(), flags.to_le_bytes()].concat();
+    let fopt: Vec<u8> = properties
+        .iter()
+        .flat_map(|(id, op)| id.to_le_bytes().into_iter().chain(op.to_le_bytes()))
+        .collect();
+    let fsp = art(shape_type << 4 | 2, 0xF00A, &fsp);
+    let fopt = art((properties.len() as u16) << 4 | 3, 0xF00B, &fopt);
+    art(0xF, 0xF004, &[fsp, fopt].concat())
+}
+
+/// A group of shapes; its own shape, `spid`, comes first.
+#[allow(dead_code)]
+pub fn art_group(spid: u32, shapes: &[Vec<u8>]) -> Vec<u8> {
+    let own = art_shape(0, spid, 1, &[]);
+    art(0xF, 0xF003, &[own, shapes.concat()].concat())
+}
+
+/// An `OfficeArtContent`: the store's records, the main text's shapes and the
+/// header document's.
+#[allow(dead_code)]
+pub fn art_content(store: &[Vec<u8>], main: &[Vec<u8>], header: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = art(0xF, 0xF000, &art((store.len() as u16) << 4 | 0xF, 0xF001, &store.concat()));
+    for (document, shapes) in [(0, main), (1, header)] {
+        v.push(document);
+        v.extend(art(0xF, 0xF002, &art_group(1, shapes)));
+    }
+    v
+}
+
+/// The bytes a test's PNG holds: the signature is all that is looked at.
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1A\n";
+
+/// A PNG BLIP record.
+#[allow(dead_code)]
+pub fn art_png() -> Vec<u8> {
+    art(0x6E00, 0xF01E, &[&[0; 17], PNG].concat())
+}
+
+/// An `OfficeArtFBSE` with its picture in it, or `delay`, its offset in the
+/// WordDocument stream.
+#[allow(dead_code)]
+pub fn art_fbse(picture: &[u8], delay: u32) -> Vec<u8> {
+    let mut body = vec![0u8; 36];
+    body[28..32].copy_from_slice(&delay.to_le_bytes());
+    body.extend_from_slice(picture);
+    art(0x62, 0xF007, &body)
+}
+
+/// A `PICFAndOfficeArtData` of a shape and the records after it.
+#[allow(dead_code)]
+pub fn picf(shape: &[u8], records: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; 68];
+    v[4..6].copy_from_slice(&68u16.to_le_bytes()); // cbHeader
+    v[6..8].copy_from_slice(&0x64u16.to_le_bytes()); // mfp.mm: MM_SHAPE
+    v.extend_from_slice(shape);
+    v.extend_from_slice(records);
+    let lcb = v.len() as u32;
+    v[..4].copy_from_slice(&lcb.to_le_bytes());
+    v
+}
+
+/// A document with each part `DocDocument::parts` reads: a text box in the text,
+/// one in a group in a table cell that holds a table, a reusable one, a floating
+/// picture, inline pictures, notes, two sections of headers and a header text
+/// box.
+#[allow(dead_code)]
+pub fn parts_sample() -> PartsDoc {
+    let para = |text, terminator, grpprl| Para {
+        text,
+        terminator,
+        grpprl,
+    };
+    let prose = |text| para(text, '\r', Vec::new());
+    let row = || para("", '\u{7}', row_grpprl(&[0, 4000], &[0]));
+    let mut doc = PartsDoc {
+        stories: [
+            vec![
+                prose("\u{1}\u{1}\u{1}i text \u{8}a box."),
+                para("cell \u{8}b end", '\u{7}', cell_grpprl()),
+                row(),
+                prose("note\u{2} typed* picture \u{8}c."),
+            ],
+            vec![prose("\u{2} first"), prose("* second")],
+            vec![
+                prose("Page \u{13} PAGE \u{14}3\u{15} of it"),
+                prose(""),
+                prose("First \u{8}d"),
+                prose(""),
+                prose("Even"),
+                prose(""),
+                prose(""),
+            ],
+            Vec::new(),
+            vec![prose("\u{2} last"), prose("")],
+            vec![
+                prose("Box one"),
+                prose("line two"),
+                para("in a cell", '\u{7}', cell_grpprl()),
+                row(),
+                prose("after"),
+                prose("reused"),
+                prose(""),
+            ],
+            vec![prose("\u{13}PAGE\u{14}7\u{15}"), prose("")],
+        ],
+        // Where the first three characters' pictures are, the second hidden,
+        // the third a form field's data.
+        runs: vec![
+            (1, vec![0x03, 0x6A, 0, 0, 0, 0]),
+            (1, vec![0x03, 0x6A, 0, 0, 0, 0, 0x3C, 0x08, 1]),
+            (1, vec![0x03, 0x6A, 0, 0, 0, 0, 0x06, 0x08, 1]),
+        ],
+        data: picf(&art_shape(75, 900, 0, &[(0x4104, 1)]), &art_fbse(&art_png(), u32::MAX)),
+        // A section's properties with sprmSFTitlePage, and a picture.
+        word: vec![(0x3A0, vec![3, 0, 0x0A, 0x30, 1]), (0x3B0, art_png())],
+        ..PartsDoc::default()
+    };
+    let (main, headers) = (doc.size(0), doc.size(2));
+    let anchor = |text| doc.cp(0, text);
+    let anchors = [
+        (anchor("\u{8}a"), 100),
+        (anchor("\u{8}b"), 200),
+        (anchor("\u{8}c"), 300),
+    ];
+    let marks = [anchor("\u{2}"), anchor("*"), main];
+    let box_one = "Box one\rline two\r".len() as u32;
+    let box_two = "in a cell\u{7}\u{7}after\r".len() as u32;
+    // Six separators; the first section's odd header, and first header; the
+    // second section's even header.
+    let first = doc.cp(2, "First");
+    let even = doc.cp(2, "Even");
+    let mut hdd = vec![0; 6];
+    hdd.extend([0, 0, first, first, first, even]);
+    hdd.extend([
+        even,
+        headers - 1,
+        headers - 1,
+        headers - 1,
+        headers - 1,
+        headers - 1,
+    ]);
+    hdd.extend([headers - 1, headers]);
+    let sed = |sepx: u32| [&[0; 2][..], &sepx.to_le_bytes(), &[0; 6]].concat();
+    doc.tables = vec![
+        (2, plc(&marks, &[vec![1, 0], vec![0, 0]])),
+        (3, plc(&[0, doc.cp(1, "*"), doc.size(1), doc.size(1)], &[])),
+        (6, plc(&[0, anchor("note"), main], &[sed(0x3A0), sed(u32::MAX)])),
+        (11, plc(&hdd, &[])),
+        (40, plcf_spa(&anchors, main)),
+        (41, plcf_spa(&[(doc.cp(2, "\u{8}d"), 400)], headers)),
+        (46, plc(&[anchor("i text"), main], &[vec![1, 0]])),
+        (47, plc(&[0, doc.size(4) - 1, doc.size(4)], &[])),
+        (
+            50,
+            art_content(
+                &[art_fbse(&art_png(), u32::MAX), art_fbse(&[], 0x3B0)],
+                &[
+                    art_shape(202, 100, 0, &[(0x80, 1)]),
+                    art_group(200, &[art_group(201, &[art_shape(202, 202, 0, &[(0x80, 2)])])]),
+                    art_shape(75, 300, 0, &[(0x4104, 2)]),
+                ],
+                &[art_shape(202, 400, 0, &[(0x80, 1)])],
+            ),
+        ),
+        (
+            56,
+            plcf_txbx(&[
+                (box_one, 100, false),
+                (box_two, 202, false),
+                ("reused\r".len() as u32, 100, true),
+            ]),
+        ),
+        (58, plcf_txbx(&[(doc.size(6) - 1, 400, false)])),
+    ];
+    doc
+}
+
 /// Append a `PlcfandTxt` ([MS-DOC] "PlcfandTxt", the comment-body boundary
 /// CPs `aCP`: `n + 2` entries for `n` comments) and a `PlcfandRef` of `n`
 /// 30-byte `ATRDPre10` entries to a built document's Table stream and point
